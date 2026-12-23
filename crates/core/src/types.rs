@@ -390,6 +390,18 @@ pub struct Project {
     /// Commits that are not pushed to the local repository.
     pub ahead: usize,
     pub missing: bool,
+    /// The names of its remotes for the local repository and for GitHub, or
+    /// empty.
+    #[serde(default)]
+    pub here: String,
+    #[serde(default)]
+    pub hub: String,
+    /// `owner/name` on GitHub, from the address of `origin`.
+    #[serde(default)]
+    pub origin: String,
+    /// `git push` goes to the local repository.
+    #[serde(default)]
+    pub pushes_here: bool,
 }
 
 /// A workflow run of a local repository.

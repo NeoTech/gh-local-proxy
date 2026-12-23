@@ -746,11 +746,13 @@ impl<'a> Gh<'a> {
 
     fn branch(&self, name: &str, file: &str, text: &str) {
         let w = &self.0;
-        w.git(&["checkout", "-q", "-b", name, "origin/main"]);
+        // After the first Push all, origin is GitHub.
+        let to = if w.git(&["remote"]).lines().any(|r| r == "local") { "local" } else { "origin" };
+        w.git(&["checkout", "-q", "-b", name, &format!("{to}/main")]);
         std::fs::write(w.0.home.join("project").join(file), text).unwrap();
         w.git(&["add", "."]);
         w.git(&["commit", "-qm", &format!("Work on {name}")]);
-        w.git(&["push", "-q", "-u", "origin", name]);
+        w.git(&["push", "-q", "-u", to, name]);
     }
 }
 
@@ -1290,8 +1292,9 @@ fn existing_projects_can_be_added() {
     std::fs::remove_file(work.join(".git/hooks/pre-push")).unwrap();
     let repo = || d.state().local.into_iter().find(|r| r.name == "My-App").unwrap();
     assert_eq!((repo().branch.as_deref(), repo().branches), (Some("main"), 2));
-    assert_eq!(w.git(&["remote", "get-url", "origin"]), "http://github.com/local.pc/My-App.git");
-    assert_eq!(w.git(&["config", "remote.origin.url"]), "https://github.com/local.pc/My-App.git");
+    // Its origin is left free for GitHub.
+    assert_eq!(w.git(&["remote"]), "local");
+    assert_eq!(w.git(&["config", "remote.local.url"]), "https://github.com/local.pc/My-App.git");
     assert!(add(work.join(".git/.."), "again").0 == 200 && d.state().local.len() == 1);
 
     // What is not in there yet shows up by itself.
@@ -1319,6 +1322,27 @@ fn existing_projects_can_be_added() {
     assert_eq!(add(d.home.join("hubby"), "").1, "hubby");
     assert_eq!(w.at("hubby", &["config", "remote.origin.url"]), "https://github.com/o/r.git");
     assert_eq!(w.at("hubby", &["config", "remote.local.url"]), "https://github.com/local.pc/hubby.git");
+
+    assert_eq!(d.state().local.iter().find(|r| r.name == "hubby").unwrap().outbox.target, "o/r");
+    // Plain push can go to either.
+    w.at("hubby", &["config", "branch.main.remote", "origin"]);
+    w.at("hubby", &["config", "branch.main.merge", "refs/heads/main"]);
+    let first = |name: &str, on: &str| d.ask(&format!("POST /local/{name}/first/{on}"), "").0;
+    let hubby = || d.state().local.into_iter().find(|r| r.name == "hubby").unwrap().project.unwrap();
+    let target = |branch: &str| w.at("hubby", &["for-each-ref", "--format=%(upstream:remotename) %(push:remotename)", &format!("refs/heads/{branch}")]);
+    assert_eq!((first("hubby", "on"), first("My-App", "on"), first("nope", "on")), (200, 400, 400));
+    assert!(hubby().pushes_here && hubby().hub == "origin" && hubby().here == "local");
+    assert_eq!(target("main"), "local local");
+    w.at("hubby", &["commit", "-q", "--allow-empty", "-m", "y"]);
+    w.at("hubby", &["push", "-q"]);
+    w.at("hubby", &["pull", "-q"]);
+    w.at("hubby", &["checkout", "-q", "-b", "v1.2/new"]);
+    w.at("hubby", &["push", "-q"]);
+    w.at("hubby", &["push", "-q", "-u", "local", "HEAD"]);
+    assert_eq!(d.state().local.iter().find(|r| r.name == "hubby").unwrap().branches, 2);
+    assert_eq!(first("hubby", "off"), 200);
+    assert!(!hubby().pushes_here);
+    assert_eq!((target("main"), target("v1.2/new")), ("origin origin".into(), "origin origin".into()));
 
     // Off the list and back again, from the project and in the usual folder.
     assert_eq!(d.ask("POST /local/hubby/forget", "").0, 200);
@@ -1538,7 +1562,8 @@ impl Hub {
             self.log.push(format!("{method} {path}"));
         }
         let parts: Vec<&str> = path.split('/').collect();
-        let git = self.dir.join("me/app.git").to_string_lossy().into_owned();
+        let name = self.repo.as_ref().unwrap_or(&b)["name"].as_str().unwrap_or("app").to_owned();
+        let git = self.dir.join(format!("me/{name}.git")).to_string_lossy().into_owned();
         match (method, parts.as_slice()) {
             ("GET", ["user"]) => return (200, json!({ "login": "me" })),
             ("POST", ["user", "repos"]) => {
@@ -1548,7 +1573,7 @@ impl Hub {
             }
             _ => {}
         }
-        let Some(repo) = self.repo.as_mut().filter(|_| path.starts_with("repos/me/app")) else { return (404, json!({ "message": "Not Found" })) };
+        let Some(repo) = self.repo.as_mut().filter(|_| path.starts_with(&format!("repos/me/{name}"))) else { return (404, json!({ "message": "Not Found" })) };
         let number = parts.get(4).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
         match (method, &parts[3..]) {
             ("GET", []) => (200, repo.clone()),
@@ -1676,6 +1701,10 @@ fn work_done_here_is_played_back_to_github() {
     let error = push_all(&d, "{}").unwrap();
     assert!(error.contains("Third"), "{error}");
     assert_eq!(push_all(&d, "{}"), None);
+    // From now on origin is GitHub, and work goes on here.
+    assert_eq!(w.git(&["config", "remote.origin.url"]), "https://github.com/me/app.git");
+    assert_eq!(w.git(&["config", "remote.local.url"]), "https://github.com/local.pc/app.git");
+    assert_eq!(w.git(&["config", "branch.main.remote"]), "local");
     {
         let h = hub.lock().unwrap();
         assert_eq!((&h.repo.as_ref().unwrap()["private"], &h.repo.as_ref().unwrap()["description"]), (&false.into(), &"Mine".into()));
@@ -1718,9 +1747,9 @@ fn work_done_here_is_played_back_to_github() {
     w.at("theirs", &["commit", "-q", "--allow-empty", "-m", "theirs"]);
     w.at("theirs", &["push", "-q", "../hub/me/app.git", "HEAD:main"]);
     w.git(&["checkout", "-q", "main"]);
-    w.git(&["pull", "-q", "origin", "main"]);
+    w.git(&["pull", "-q", "local", "main"]);
     w.commit("ours");
-    w.git(&["push", "-q", "origin", "main"]);
+    w.git(&["push", "-q", "local", "main"]);
     assert!(push_all(&d, "{}").unwrap().contains("did not take it"));
 }
 
@@ -1851,16 +1880,16 @@ fn branches_can_stay_here() {
     assert!(out().branches.iter().all(|b| b.goes) && out().branches.len() == 2);
     assert_eq!((choose("side", false), choose("nope", false)), (200, 400));
     assert_eq!(push_all(&d, "{}"), None);
-    assert!(there("main") == w.git(&["rev-parse", "origin/main"]) && there("side").is_empty());
+    assert!(there("main") == w.git(&["rev-parse", "local/main"]) && there("side").is_empty());
     let o = out();
     assert!(o.count == 0 && o.branches.len() == 1 && !o.branches[0].goes, "{o:?}");
 
     // It goes on here, while others are sent.
     w.commit("more");
-    w.git(&["push", "-q", "origin", "side"]);
+    w.git(&["push", "-q", "local", "side"]);
     w.git(&["checkout", "-q", "main"]);
     w.commit("other");
-    w.git(&["push", "-q", "origin", "main"]);
+    w.git(&["push", "-q", "local", "main"]);
     assert_eq!(push_all(&d, "{}"), None);
     assert!(there("main") == w.git(&["rev-parse", "main"]) && there("side").is_empty() && out().count == 0);
     // Later it goes after all, with everything since.
@@ -1878,4 +1907,30 @@ fn branches_can_stay_here() {
     assert_eq!(choose("fix", false), 400);
     assert_eq!(push_all(&d, "{}"), None);
     assert_eq!(there("fix"), w.git(&["rev-parse", "fix"]));
+}
+
+#[test]
+fn push_all_goes_to_origin() {
+    let home = std::env::temp_dir().join(format!("glp-{}-orig", std::process::id()));
+    let (url, _hub) = Hub { dir: home.join("hub"), ..Default::default() }.serve();
+    let d = Daemon::start("orig", &url, |s| s.throttle.write_gap_ms = 0);
+    let g = Gh::new(&d, Default::default());
+    let w = &g.0;
+    w.git(&["remote", "add", "origin", "git@github.com:me/theirs.git"]);
+    let path = home.join("project");
+    assert_eq!(d.ask("POST /adopt", &serde_json::json!({ "path": path, "name": "app" }).to_string()).0, 200);
+    let target = || d.state().local[0].outbox.target.clone();
+    assert_eq!(target(), "me/theirs");
+    assert!(push_all(&d, r#"{"to":"me/other"}"#).unwrap().contains("origin is me/theirs"));
+    assert_eq!(push_all(&d, "{}"), None);
+    assert_eq!(w.at("hub/me/theirs.git", &["--git-dir=.", "rev-parse", "main"]), w.git(&["rev-parse", "main"]));
+    assert_eq!(w.git(&["config", "remote.origin.url"]), "git@github.com:me/theirs.git");
+
+    // Numbers from one repository mean something else in another.
+    assert_eq!(d.ask("POST /local/app/first/on", "").0, 200);
+    g.gh(&["issue", "create", "-R", "local.pc/app", "-t", "One", "-b", ""]);
+    assert_eq!(push_all(&d, "{}"), None);
+    w.git(&["remote", "set-url", "origin", "https://github.com/me/third.git"]);
+    g.gh(&["issue", "comment", "1", "-R", "local.pc/app", "-b", "more"]);
+    assert!(push_all(&d, "{}").unwrap().contains("Issues and pull requests went to me/theirs"));
 }

@@ -112,6 +112,8 @@ enum Repo {
     },
     /// Let push-all send a branch, or keep it on this computer
     Branch { name: String, branch: String, switch: Switch },
+    /// Make git push and pull in its project use this computer, or GitHub again
+    LocalFirst { name: String, switch: Switch },
     /// Take one off the list. Nothing is deleted, and adding it again brings it back
     Forget { name: String },
     /// Let its workflows run on this computer, or stop that
@@ -406,7 +408,7 @@ fn repos(c: &mut Client, repo: Repo, json: bool, done: impl Fn(&str)) -> Result<
         }
         Repo::New { name } => {
             c.run(Command::NewRepo(name.clone()))?;
-            done(&format!("Made. In a project: git remote add origin https://github.com/{}/{name}", glp_core::LOCAL_OWNER));
+            done(&format!("Made. In a project: git remote add local https://github.com/{}/{name}", glp_core::LOCAL_OWNER));
         }
         Repo::Add { folder, name } => {
             // The daemon has another current folder.
@@ -418,6 +420,11 @@ fn repos(c: &mut Client, repo: Repo, json: bool, done: impl Fn(&str)) -> Result<
             let goes = switch == Switch::On;
             c.run(Command::Branch { repo: name, how: glp_core::BranchChoice { name: branch, goes } })?;
             done(if goes { "This branch goes to GitHub with push-all." } else { "This branch stays here until you turn it on again." });
+        }
+        Repo::LocalFirst { name, switch } => {
+            let on = switch == Switch::On;
+            c.run(Command::LocalFirst { repo: name, on })?;
+            done(if on { "git push and git pull use this computer now. GitHub gets it with push-all." } else { "git push and git pull use GitHub again." });
         }
         Repo::Forget { name } => {
             c.run(Command::Forget(name))?;

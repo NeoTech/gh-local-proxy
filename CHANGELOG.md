@@ -1,5 +1,20 @@
 # Changes
 
+## 0.5.1
+
+- **Work on this PC first, with plain `git push` and `git pull`.** A switch per
+  project under *Local repositories* makes your branches follow `local` (this PC) or
+  `origin` (GitHub). In a terminal: `glp repo local-first NAME on`.
+- **`origin` is always GitHub.** Adding a project names the repository on this PC
+  `local`, also when there is no `origin` yet. *Push all* always goes to `origin`. If
+  there is none, it makes the repository on GitHub and sets it. A project from
+  `gh repo create` with *Work locally* on gets its `origin` renamed to `local` then.
+- "Commits not pushed" now says what it means: they are not in the repository on this
+  PC. They can be on GitHub already.
+- `release.ps1` asks GitHub through `gh` instead of ssh.
+
+Needs `git` and `gh`, and 64-bit Windows or 64-bit Linux with glibc 2.35 or newer.
+
 ## 0.5.0
 
 - **Update from inside the app.** It asks GitHub once a day whether there is a new

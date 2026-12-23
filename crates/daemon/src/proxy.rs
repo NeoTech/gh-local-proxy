@@ -308,6 +308,15 @@ async fn mixed(state: Arc<State>, origin: Origin, asked: Asked, m: crate::gql::H
 async fn one(state: Arc<State>, origin: Origin, asked: Asked, body: Bytes) -> Result<Response<Body>, Error> {
     let Asked { begun, mut parts, host, path, method, mut stream } = asked;
     let class = classify(method.as_str(), &host, &path, &body);
+    if let Some(folder) = origin.caller.folder.as_ref().filter(|_| class.write) {
+        // A new repository's push does not say which folder it comes from.
+        let mut all = state.callers.lock().unwrap();
+        all.retain(|f| f != folder);
+        all.push(folder.clone());
+        if all.len() > 16 {
+            all.remove(0);
+        }
+    }
     let auth = text(&parts.headers, "authorization").to_owned();
     let who = hash(&[auth.as_bytes()]);
     let account = match auth.is_empty() {

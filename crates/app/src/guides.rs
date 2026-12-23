@@ -197,9 +197,7 @@ impl App {
             }
             ui.label(dim("The same in a terminal, in the folder of this app:"));
             copy_line(ui, "glp repo push-all NAME", "glp repo push-all NAME");
-            step(ui, 5, "The project's remote stays on this PC, so you can go on like this. To work with GitHub directly instead, fill in the owner and name:");
-            let switch = "git remote set-url origin https://github.com/OWNER/NAME.git";
-            copy_line(ui, switch, switch);
+            step(ui, 5, "From then on origin is GitHub and local is this PC. Plain git push and git pull go on using this PC. To work with GitHub directly, turn off \"git push and git pull use this PC\" for the project.");
             ui.add_space(4.0);
             ui.label("Good to know");
             ui.label(dim("Issues can get other numbers on GitHub. Mentions like #3 are changed to match. Everything is dated the day it is sent and is in your name."));

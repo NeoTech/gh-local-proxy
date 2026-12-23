@@ -147,11 +147,15 @@ Not there: releases, projects, milestones and comments on single
 lines. `gh repo delete` is refused, because there may be no other copy.
 
 **Add an existing project** in the app takes in a project you already have. The
-folder stays where it is and gets a remote: `origin` if it has none, otherwise
-`local`. Its branches and tags are copied to a local repository, and the app
+folder stays where it is and gets a remote named `local`. `origin` is for GitHub. Its branches and tags are copied to a local repository, and the app
 shows what is not committed or pushed yet. With a GitHub `origin`, gh goes on
 using GitHub in that folder; add `-R local.pc/NAME` for the local one. A bare
 repository is used where it is.
+
+Plain `git push` and `git pull` go where your branches point. The switch **git push
+and git pull use this PC** makes them follow `local`, for new branches too, or `origin`
+again. It changes only the project's own git settings, never an address. When it is on,
+fetch what others did on GitHub with `git pull origin BRANCH`.
 
 New repositories go to `repos` in the home folder, or to a folder you choose.
 
@@ -165,7 +169,9 @@ through the proxy. The usual command then makes the repository on this computer:
 What happens in a local repository is recorded: commits, issues, pull requests,
 labels, comments, reviews and merges. **Push all**, or `glp repo push-all NAME`,
 plays it back to GitHub in order. If there is no such repository on GitHub, it is
-made, private unless you asked for a public one. The next *Push all* sends only
+made, private unless you asked for a public one. It always goes to the project's
+`origin`. If there is none on GitHub yet, it sets `origin`, and the repository on this
+PC goes on as `local`; plain `git push` still goes there. The next *Push all* sends only
 what is new.
 
 To keep a branch here, untick it above *Push all*, or run
@@ -184,9 +190,8 @@ always goes along.
   You can also leave out that step. What belongs to it is left out too.
 - A repository on GitHub that has something in it is refused, unless you say that
   this belongs there. Commits that others pushed are never overwritten.
-- It goes one way. What others do on GitHub does not come back by itself. The
-  project's remote stays local; to work with GitHub directly from then on:
-  `git remote set-url origin https://github.com/OWNER/NAME.git`
+- It goes one way. What others do on GitHub does not come back by itself. To work
+  with GitHub directly from then on, turn off **git push and git pull use this PC**.
 - Workflow runs are not played back. Pull requests that were finished before
   0.2.0 arrive as closed issues that say so.
 
@@ -261,6 +266,7 @@ For a single command, add `-R local.pc/NAME` or `-R OWNER/NAME`.
 | `glp work-locally on` | `gh repo create` stays on this computer |
 | `glp repo list`, `new`, `add`, `show NAME` | Local repositories |
 | `glp repo workflows NAME on` | Run its workflows here, or one with `--file`. With `--github` it is about GitHub Actions |
+| `glp repo local-first NAME on` | Plain `git push` and `git pull` use this computer, or GitHub with `off` |
 | `glp repo push-all NAME` | Play everything back to GitHub |
 | `glp repo branch NAME BRANCH off` | Keep a branch out of it |
 | `glp settings` | Show or change settings |

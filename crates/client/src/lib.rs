@@ -31,6 +31,8 @@ pub enum Command {
     AskGithub(String),
     /// Whether playing back sends a branch, or it stays here.
     Branch { repo: String, how: glp_core::BranchChoice },
+    /// Whether git push and pull in its project use this computer or GitHub.
+    LocalFirst { repo: String, on: bool },
     StopRun(u64),
     /// Play everything that happened in a local repository back to GitHub.
     PushAll { repo: String, how: PushAll },
@@ -67,6 +69,7 @@ impl Client {
             Command::Workflow { repo, how } => self.post(&format!("/local/{}/workflow", plain(&repo)?), serde_json::to_string(&how).ok()),
             Command::AskGithub(repo) => self.post(&format!("/local/{}/workflows/github", plain(&repo)?), None),
             Command::Branch { repo, how } => self.post(&format!("/local/{}/branch", plain(&repo)?), serde_json::to_string(&how).ok()),
+            Command::LocalFirst { repo, on } => self.post(&format!("/local/{}/first/{}", plain(&repo)?, if on { "on" } else { "off" }), None),
             Command::StopRun(id) => self.post(&format!("/run/{id}/cancel"), None),
             Command::PushAll { repo, how } => self.post(&format!("/local/{}/push-all", plain(&repo)?), serde_json::to_string(&how).ok()),
             Command::RouteGh(on) => {

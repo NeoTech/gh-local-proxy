@@ -29,6 +29,8 @@ pub struct State {
     /// Local repositories on their way to GitHub.
     pub plays: Mutex<HashMap<String, crate::play::Playback>>,
     /// Shown by our own requests that the person approved already.
+    /// Folders that gh was last used in for local repositories.
+    pub callers: Mutex<Vec<std::path::PathBuf>>,
     pub passes: Mutex<crate::there::Passes>,
     /// What GitHub runs, by the local repository.
     pub there: Mutex<HashMap<String, crate::there::There>>,
@@ -153,6 +155,7 @@ impl State {
             stop: Notify::new(),
             pushes: Default::default(),
             plays: Default::default(),
+            callers: Default::default(),
             passes: Default::default(),
             there: Default::default(),
             there_turn: Default::default(),

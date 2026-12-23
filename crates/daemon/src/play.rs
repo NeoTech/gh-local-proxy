@@ -144,9 +144,21 @@ impl Player {
     async fn play(mut self, how: PushAll) -> Result<(), String> {
         let text = |(_, e): No| e;
         self.login = self.api("GET", "user", None).await.map_err(text)?["login"].as_str().unwrap_or("").to_owned();
-        let repo = self.state.forge().repo(&self.key).map_err(|e| e.text)?;
-        self.target = self.place(&repo, how.to).await?;
-        let found = self.find(&repo, how.public, how.existing).await?;
+        let mut repo = self.state.forge().repo(&self.key).map_err(|e| e.text)?;
+        let origin = crate::local::origin(&self.state, &self.key).await;
+        let known = origin.is_some();
+        self.target = match origin {
+            Some(origin) => {
+                self.settle(&mut repo, &origin, how.to.as_deref()).await?;
+                origin
+            }
+            None => self.place(&repo, how.to).await?,
+        };
+        // Whoever has it as origin knows what is in it.
+        let found = self.find(&repo, how.public, how.existing || known).await?;
+        if !known {
+            crate::local::give_origin(&self.state, &self.key, &self.address().await).await?;
+        }
         {
             let forge = self.state.forge();
             let mut r = forge.repo(&self.key).map_err(|e| e.text)?;
@@ -207,6 +219,28 @@ impl Player {
 
     fn dir(&self) -> PathBuf {
         crate::local::dir(&self.state.home, &self.key)
+    }
+
+    /// Everything goes to `origin`. That can be another one than the last time.
+    async fn settle(&self, repo: &mut crate::forge::Repo, origin: &str, to: Option<&str>) -> Result<(), String> {
+        let same = |a: &str| a.eq_ignore_ascii_case(origin) || format!("{}/{a}", self.login).eq_ignore_ascii_case(origin);
+        if to.is_some_and(|t| !same(t)) {
+            return Err(format!("The project's origin is {origin}, and that is where it goes. To change that: git remote set-url origin ADDRESS"));
+        }
+        if repo.upstream.is_empty() || same(&repo.upstream) {
+            return Ok(());
+        }
+        let names = self.state.forge().steps(&self.key).map_err(|e| e.text)?.1;
+        let id = async |r: &str| self.api("GET", &format!("repos/{r}"), None).await.ok().and_then(|v| v["id"].as_u64());
+        let (before, after) = (id(&repo.upstream).await, id(origin).await);
+        if before.is_some() && before == after {
+            return Ok(()); // It was renamed.
+        }
+        if !names.items.is_empty() {
+            return Err(format!("Issues and pull requests went to {} before, but origin is {origin} now. Their numbers would not fit. Set origin back to go on.", repo.upstream));
+        }
+        repo.upstream.clear();
+        Ok(())
     }
 
     async fn place(&self, repo: &crate::forge::Repo, to: Option<String>) -> Result<String, String> {
@@ -274,6 +308,11 @@ impl Player {
         if let Ok(base) = std::env::var("GH_LOCAL_PROXY_GIT_UPSTREAM") {
             return format!("{base}/{}.git", self.target);
         }
+        self.address().await
+    }
+
+    /// In the way that gh is set to.
+    async fn address(&self) -> String {
         let mut cmd = Command::new("gh");
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);

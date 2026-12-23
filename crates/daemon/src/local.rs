@@ -198,7 +198,8 @@ pub async fn adopt(state: &Arc<State>, path: &str, name: &str) -> Result<String,
         return Ok(r.name.clone());
     }
     let has = |n: &str| remotes.lines().any(|l| l.split_whitespace().next() == Some(n));
-    let remote = ["origin", "local", "local-pc"].into_iter().find(|n| !has(n)).ok_or("The project has no free name for a remote.")?;
+    // `origin` is for GitHub, also when it is not there yet.
+    let remote = ["local", "local-pc"].into_iter().find(|n| !has(n)).ok_or("The project has no free name for a remote.")?;
 
     create(state, &name).await?;
     state.forge().wipe(&name);
@@ -232,10 +233,10 @@ pub async fn adopt(state: &Arc<State>, path: &str, name: &str) -> Result<String,
     };
     // As after a push: git knows what is there, and where plain `push` goes.
     let _ = ask(&top, &["fetch", "-q", "--no-tags", &there, &format!("+refs/heads/*:refs/remotes/{remote}/*")]).await;
-    if remote == "origin" {
+    if !has("origin") {
         for b in list.lines().filter_map(|l| l.strip_prefix("refs/heads/")) {
             if ask(&top, &["config", &format!("branch.{b}.remote")]).await.is_err() {
-                let _ = ask(&top, &["branch", "-q", &format!("--set-upstream-to=origin/{b}"), b]).await;
+                let _ = ask(&top, &["branch", "-q", &format!("--set-upstream-to={remote}/{b}"), b]).await;
             }
         }
     }
@@ -296,6 +297,150 @@ pub fn forget(state: &State, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What a project's settings say about its remotes.
+#[derive(Default)]
+struct Remotes {
+    /// Names, in git's order, and addresses.
+    all: Vec<(String, String)>,
+    push_default: String,
+    /// Branch, `remote` or `pushremote`, and the name.
+    branches: Vec<(String, String, String)>,
+    /// gh knows which one to use.
+    gh_told: bool,
+}
+
+impl Remotes {
+    fn read(listed: &str) -> Self {
+        let mut r = Self::default();
+        for (key, value) in listed.lines().filter_map(|l| l.split_once(' ')) {
+            if key == "remote.pushdefault" {
+                r.push_default = value.into();
+            } else if let Some(name) = key.strip_prefix("remote.").and_then(|k| k.strip_suffix(".url")) {
+                r.all.push((name.into(), value.into()));
+            } else if key.ends_with(".gh-resolved") {
+                r.gh_told = true;
+            } else if let Some((branch, what)) = key.strip_prefix("branch.").and_then(|k| k.rsplit_once('.'))
+                && ["remote", "pushremote"].contains(&what)
+            {
+                r.branches.push((branch.into(), what.into(), value.into()));
+            }
+        }
+        r
+    }
+
+    /// The one for the local repository, and the one for GitHub.
+    fn sides(&self, repo: &str) -> (String, String) {
+        let ours = format!("/{LOCAL_OWNER}/{repo}").to_lowercase();
+        let is_ours = |url: &str| url.to_lowercase().trim_end_matches(".git").ends_with(&ours);
+        let here = self.all.iter().find(|(_, url)| is_ours(url));
+        let mut others: Vec<_> = self.all.iter().filter(|(_, url)| url.to_lowercase().contains("github.com") && !url.contains(LOCAL_OWNER)).collect();
+        others.sort_by_key(|(name, _)| name != "origin");
+        let name = |r: Option<&(String, String)>| r.map(|r| r.0.clone()).unwrap_or_default();
+        (name(here), name(others.first().copied()))
+    }
+
+    /// The repository on GitHub that `origin` stands for.
+    fn origin(&self) -> Option<String> {
+        on_github(&self.all.iter().find(|r| r.0 == "origin")?.1)
+    }
+
+    /// Where a push from this branch goes, by git's own rules.
+    fn push(&self, branch: &str) -> &str {
+        let of = |what: &str| self.branches.iter().rfind(|b| b.0 == branch && b.1 == what).map(|b| b.2.as_str());
+        let default = Some(self.push_default.as_str()).filter(|d| !d.is_empty());
+        let only = if let [(name, _)] = &self.all[..] { name } else { "origin" };
+        of("pushremote").or(default).or_else(|| of("remote")).unwrap_or(only)
+    }
+}
+
+const REMOTES: [&str; 3] = ["config", "--get-regexp", r"^(remote\..*\.(url|gh-resolved)|remote\.pushdefault|branch\..*\.(remote|pushremote))$"];
+
+/// `owner/name`, if it is an address on GitHub.
+fn on_github(url: &str) -> Option<String> {
+    let at = url.to_ascii_lowercase().find("github.com")?;
+    let path = url[at + "github.com".len()..].trim_end_matches('/');
+    let (rest, name) = path.strip_suffix(".git").unwrap_or(path).rsplit_once('/')?;
+    let owner = rest.rsplit(['/', ':']).next()?;
+    (good(owner) && good(name) && !owner.eq_ignore_ascii_case(LOCAL_OWNER)).then(|| format!("{owner}/{name}"))
+}
+
+/// The folder someone works in, and its remotes.
+async fn workplace(state: &State, name: &str) -> Option<(PathBuf, Remotes)> {
+    let path = PathBuf::from(state.local.lock().unwrap().get(&name.to_ascii_lowercase())?.project.as_ref()?.path.clone());
+    let listed = run(git().arg("-C").arg(&path).args(REMOTES)).await.ok()?;
+    Some((path, Remotes::read(&String::from_utf8_lossy(&listed))))
+}
+
+/// Where Push all goes, if the project says so.
+pub async fn origin(state: &State, name: &str) -> Option<String> {
+    workplace(state, name).await?.1.origin()
+}
+
+/// Makes `origin` stand for the repository on GitHub, when the project has none
+/// there. gh calls a new repository `origin`, also one that stays here. Push and
+/// pull go on where they went, under the name `local`.
+pub async fn give_origin(state: &State, name: &str, url: &str) -> Result<(), String> {
+    let Some((path, set)) = workplace(state, name).await else { return Ok(()) };
+    let (mut here, _) = set.sides(name);
+    let has = |n: &str| set.all.iter().any(|r| r.0 == n);
+    if here.is_empty() || (has("origin") && here != "origin") {
+        return Ok(());
+    }
+    let ask = async |args: &[&str]| run(git().arg("-C").arg(&path).args(args)).await.map(drop);
+    if here == "origin" {
+        let new = ["local", "local-pc"].into_iter().find(|n| !has(n)).ok_or("The project has no free name for a remote.")?;
+        ask(&["remote", "rename", "origin", new]).await?;
+        if set.push_default == "origin" {
+            ask(&["config", "--local", "remote.pushDefault", new]).await?;
+        }
+        here = new.into();
+    }
+    // Without this, gh would take the new one from now on.
+    if !set.gh_told {
+        ask(&["config", "--local", &format!("remote.{here}.gh-resolved"), "base"]).await?;
+    }
+    ask(&["remote", "add", "origin", url]).await
+}
+
+/// Learns which folder a repository made by gh belongs to.
+async fn link(state: &State, name: &str) {
+    if state.local.lock().unwrap().get(&name.to_ascii_lowercase()).is_none_or(|r| r.project.is_some()) {
+        return;
+    }
+    let callers = state.callers.lock().unwrap().clone();
+    let full = format!("/{LOCAL_OWNER}/{name}");
+    if let Some(root) = callers.iter().rev().find_map(|c| crate::caller::checkout(c, &full)) {
+        let _ = run(git().args(at(&dir(&state.home, name))).args(["config", "glp.project", &root])).await;
+        look(state, name).await;
+        watch(state).await;
+    }
+}
+
+/// Makes push and pull in the project use this computer, or GitHub again. Only
+/// changes the project's own settings.
+pub async fn first(state: &State, name: &str, on: bool) -> Result<(), String> {
+    let known = state.local.lock().unwrap().get(&name.to_ascii_lowercase()).cloned().ok_or(format!("There is no local repository {name}."))?;
+    let path = known.project.map(|p| p.path).ok_or("This repository has no project folder in the list. Add the project first.")?;
+    let ask = async |args: &[&str]| run(git().arg("-C").arg(&path).args(args)).await.map(|o| String::from_utf8_lossy(&o).into_owned());
+    let set = Remotes::read(&ask(&REMOTES).await?);
+    let (here, hub) = set.sides(name);
+    if here.is_empty() || hub.is_empty() {
+        return Err("The project needs a remote for this repository and one for GitHub to choose between.".into());
+    }
+    let (from, to) = if on { (&hub, &here) } else { (&here, &hub) };
+    for (branch, what, _) in set.branches.iter().filter(|b| b.2 == *from) {
+        ask(&["config", "--local", &format!("branch.{branch}.{what}"), to]).await?;
+    }
+    // Branches that are yet to come follow this.
+    if on {
+        ask(&["config", "--local", "remote.pushDefault", to]).await?;
+    } else if set.push_default == *from {
+        ask(&["config", "--local", "--unset-all", "remote.pushDefault"]).await?;
+    }
+    watch(state).await;
+    Ok(())
+}
+
 /// Looks at the folders people work in. Reads only.
 pub async fn watch(state: &State) {
     let all: Vec<LocalRepo> = state.local.lock().unwrap().values().filter(|r| r.project.is_some()).cloned().collect();
@@ -319,10 +464,17 @@ pub async fn watch(state: &State) {
                 let ahead = if oid.starts_with('(') { None } else { ask(&args).await };
                 (p.branch, p.changed) = (head("# branch.head "), changed);
                 p.ahead = ahead.and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+                let set = Remotes::read(&ask(&REMOTES).await.unwrap_or_default());
+                (p.here, p.hub) = set.sides(&r.name);
+                p.origin = set.origin().unwrap_or_default();
+                p.pushes_here = !p.here.is_empty() && set.push(&p.branch) == p.here;
             }
             None => p.missing = true,
         }
         if let Some(r) = state.local.lock().unwrap().get_mut(&key) {
+            if !p.origin.is_empty() {
+                r.outbox.target = p.origin.clone();
+            }
             r.project = Some(p);
         }
     }
@@ -400,6 +552,9 @@ pub async fn look(state: &State, name: &str) {
         Some(p) if p.path == path => p,
         _ => Project { path, ..Default::default() },
     });
+    if let Some(p) = project.as_ref().filter(|p| !p.origin.is_empty()) {
+        repo.outbox.target = p.origin.clone();
+    }
     all.insert(folder, LocalRepo { project, ..repo });
 }
 
@@ -411,6 +566,7 @@ pub async fn pushed(state: &Arc<State>, name: &str, quiet: bool) {
     look(state, name).await;
     crate::runs::settle(state, name, quiet).await;
     look(state, name).await;
+    link(state, name).await;
 }
 
 /// Answers gh. One request at a time, so changes never cross.
@@ -439,5 +595,20 @@ pub async fn gh(state: &Arc<State>, method: String, path: String, accept: String
             answer
         }
         Err(_) => Answer { status: 500, kind: "application/json", body: br#"{"message":"GH Local Proxy ran into a problem"}"#.to_vec(), more: false },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_on_github() {
+        for a in ["git@github.com:o/r.git", "https://github.com/o/r", "ssh://git@github.com/o/r.git", "ssh://git@ssh.github.com:443/o/r.git", "https://x@github.com/o/r/"] {
+            assert_eq!(on_github(a).as_deref(), Some("o/r"), "{a}");
+        }
+        for a in ["https://github.com/local.pc/r.git", "https://gitlab.com/o/r.git", "../r.git", "https://github.com/r", ""] {
+            assert_eq!(on_github(a), None, "{a}");
+        }
     }
 }

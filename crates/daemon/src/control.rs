@@ -153,6 +153,10 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Response<Body> {
                 Err(e) => reply(StatusCode::BAD_REQUEST, e),
             }
         }
+        ("POST", ["local", name, "first", on @ ("on" | "off")]) => match crate::local::first(&state, name, *on == "on").await {
+            Ok(()) => ok(),
+            Err(e) => reply(StatusCode::BAD_REQUEST, e),
+        },
         // What GitHub says about them comes later.
         ("POST", ["local", name, "workflows", "github"]) => match crate::there::ask(&state, name, None) {
             Ok(()) => {

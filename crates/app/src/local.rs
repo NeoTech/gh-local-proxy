@@ -122,6 +122,21 @@ impl App {
             }
             if let Some(p) = &r.project {
                 project(ui, p);
+                if !p.here.is_empty() && !p.hub.is_empty() && !p.missing {
+                    let mut on = p.pushes_here;
+                    let now = if on {
+                        format!("On: they use this PC ({}). GitHub gets it with Push all. For what others did on GitHub: git pull {} {}", p.here, p.hub, p.branch)
+                    } else {
+                        format!("Off: they use GitHub ({}). Turn it on to push here first and send it to GitHub later with Push all.", p.hub)
+                    };
+                    let runs = if r.run_workflows { " Each push here runs the workflows that are on." } else { "" };
+                    setting(ui, "git push and git pull use this PC", &(now + runs), |ui| {
+                        let control = ui.add_enabled_ui(!self.model.offline, |ui| switch(ui, &mut on, "git push and git pull use this PC")).inner;
+                        if control.changed() {
+                            self.asks.push(Ask::Do(Command::LocalFirst { repo: r.name.clone(), on }));
+                        }
+                    });
+                }
             }
             if let Some(branch) = &r.branch {
                 ui.horizontal(|ui| {
@@ -492,10 +507,11 @@ fn project(ui: &mut Ui, p: &Project) {
             ui.label(egui::RichText::new(plural(p.changed as u64, "file not committed", "files not committed")).color(AMBER));
         }
         if p.ahead > 0 {
-            ui.label(egui::RichText::new(plural(p.ahead as u64, "commit not pushed", "commits not pushed")).color(AMBER));
+            let about = if p.here.is_empty() { "These are not in the local repository.".into() } else { format!("They can be on GitHub already. To put them here: git push {} {}", p.here, p.branch) };
+            ui.label(egui::RichText::new(plural(p.ahead as u64, "commit not in the repository here", "commits not in the repository here")).color(AMBER)).on_hover_text(about);
         }
         if p.changed + p.ahead == 0 && !p.branch.is_empty() {
-            ui.label(dim("all pushed"));
+            ui.label(dim("all of it is in the repository here"));
         }
     });
 }
