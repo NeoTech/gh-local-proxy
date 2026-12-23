@@ -1,7 +1,7 @@
 //! Everything a person can have the daemon do, as commands. The desktop app and
 //! the command line tool are two ways to give the same ones.
 
-use glp_core::{Control, Detail, PushAll, Settings, Snapshot, route};
+use glp_core::{Control, Detail, FlowChange, Look, PushAll, RunDetail, Settings, Snapshot, route};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,8 @@ pub enum Command {
     Forget(String),
     /// Whether a local repository may run its workflows.
     Workflows { repo: String, on: bool },
+    /// What one workflow of a repository may do.
+    Workflow { repo: String, how: FlowChange },
     StopRun(u64),
     /// Play everything that happened in a local repository back to GitHub.
     PushAll { repo: String, how: PushAll },
@@ -56,6 +58,7 @@ impl Client {
             Command::Adopt { path, name } => self.post("/adopt", Some(serde_json::json!({ "path": path, "name": name }).to_string())),
             Command::Forget(name) => self.post(&format!("/local/{}/forget", plain(&name)?), None),
             Command::Workflows { repo, on } => self.post(&format!("/local/{}/workflows/{}", plain(&repo)?, if on { "on" } else { "off" }), None),
+            Command::Workflow { repo, how } => self.post(&format!("/local/{}/workflow", plain(&repo)?), serde_json::to_string(&how).ok()),
             Command::StopRun(id) => self.post(&format!("/run/{id}/cancel"), None),
             Command::PushAll { repo, how } => self.post(&format!("/local/{}/push-all", plain(&repo)?), serde_json::to_string(&how).ok()),
             Command::RouteGh(on) => {
@@ -82,6 +85,12 @@ impl Client {
 
     pub fn detail(&mut self, id: u64) -> Result<Detail, String> {
         serde_json::from_str(&self.call("GET", &format!("/detail/{id}"), None)?).map_err(|e| e.to_string())
+    }
+
+    /// A workflow run, and the end of one of its logs.
+    pub fn look(&mut self, at: Look) -> Result<RunDetail, String> {
+        let place = |n: Option<usize>| n.map_or("-".into(), |n| n.to_string());
+        serde_json::from_str(&self.call("GET", &format!("/run/{}/{}/{}", at.run, place(at.job), place(at.step)), None)?).map_err(|e| e.to_string())
     }
 
     fn post(&mut self, path: &str, body: Option<String>) -> Result<(), String> {

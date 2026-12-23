@@ -5,7 +5,7 @@ use crate::link::{Ask, Command};
 use crate::theme::*;
 use crate::widgets::*;
 use eframe::egui::{self, Align, Key, Layout, TextEdit, Ui};
-use glp_core::{LOCAL_OWNER, LocalRepo, LocalRun, Project, PushAll, Settings};
+use glp_core::{FlowChange, LOCAL_OWNER, LocalFlow, LocalRepo, LocalRun, Look, Project, PushAll, Settings};
 
 pub fn address(name: &str) -> String {
     format!("https://github.com/{LOCAL_OWNER}/{name}.git")
@@ -225,6 +225,11 @@ impl App {
                 }
             });
         });
+        if r.run_workflows {
+            for f in &r.flows {
+                self.flow(ui, r, f);
+            }
+        }
         if r.runs.is_empty() {
             if r.run_workflows {
                 ui.label(dim("No runs yet. The next push starts them."));
@@ -243,6 +248,24 @@ impl App {
             if r.runs.len() > 8 {
                 ui.label(dim("Older ones: gh run list"));
             }
+        });
+    }
+
+    fn flow(&mut self, ui: &mut Ui, r: &LocalRepo, f: &LocalFlow) {
+        let mut change = |on, login| self.asks.push(Ask::Do(Command::Workflow { repo: r.name.clone(), how: FlowChange { file: f.path.clone(), on, login } }));
+        ui.horizontal(|ui| {
+            let (mut on, mut login) = (f.on, f.login);
+            if switch(ui, &mut on, &f.name).changed() {
+                change(Some(on), None);
+            }
+            ui.label(&f.name);
+            ui.label(mono(f.path.rsplit('/').next().unwrap_or("")).color(DIM));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let about = "Off: gh in this workflow reaches only this PC.\nOn: it can do on GitHub whatever you can, such as publish a release. The workflow does not see your login, and changes wait under Held changes if you turned that on.";
+                if ui.add_enabled(f.on, egui::Checkbox::new(&mut login, "May use my GitHub login")).on_hover_text(about).changed() {
+                    change(None, Some(login));
+                }
+            });
         });
     }
 
@@ -265,16 +288,140 @@ impl App {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     badge(ui, &run.workflow, BLUE);
                     ui.label(mono(&run.branch).color(DIM));
-                    let log = if run.conclusion == "failure" { "--log-failed" } else { "--log" };
-                    let show = format!("gh run view {} -R {LOCAL_OWNER}/{} {log}", run.id, r.name);
-                    let title = ui.add(egui::Label::new(&run.title).truncate().sense(egui::Sense::click()));
-                    if title.on_hover_text(format!("Click to copy: {show}")).clicked() {
-                        ui.ctx().copy_text(show);
+                    let open = self.look.is_some_and(|l| l.run == run.id);
+                    let text = format!("{} {}", if open { "▼" } else { "►" }, run.title);
+                    let title = ui.add(egui::Label::new(text).truncate().sense(egui::Sense::click()));
+                    if title.on_hover_text("Click to see its steps and log").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.open_run((!open).then_some(Look { run: run.id, ..Default::default() }));
                     }
                 });
             });
         });
+        if self.look.is_some_and(|l| l.run == run.id) {
+            self.inside(ui, r, run);
+        }
     }
+
+    pub fn open_run(&mut self, look: Option<Look>) {
+        self.show_run = look.is_some_and(|l| self.look.is_none_or(|old| old.run != l.run));
+        self.look = look;
+        self.asks.push(Ask::Look(look));
+    }
+
+    /// Jobs, steps and the log of the run that is open.
+    fn inside(&mut self, ui: &mut Ui, r: &LocalRepo, run: &LocalRun) {
+        let Some(look) = self.look else { return };
+        let detail = match &self.model.run {
+            Some((at, Ok(d))) if at.run == run.id => d.clone(),
+            Some((at, Err(e))) if at.run == run.id => {
+                ui.label(egui::RichText::new(e).color(RED));
+                return;
+            }
+            _ => {
+                ui.label(dim("Loading"));
+                return;
+            }
+        };
+        let mut next = look;
+        let frame = egui::Frame::new().fill(BG).corner_radius(6).inner_margin(10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                for (i, j) in detail.jobs.iter().enumerate() {
+                    let text = format!("{} {}  {}", sign(&j.status, &j.conclusion).0, j.name, took(j.started, j.completed));
+                    if ui.selectable_label(i == detail.job, egui::RichText::new(text).color(sign(&j.status, &j.conclusion).1)).clicked() {
+                        next = Look { run: run.id, job: Some(i), step: None };
+                    }
+                }
+            });
+            let Some(job) = detail.jobs.get(detail.job) else { return };
+            for n in &job.notes {
+                ui.label(egui::RichText::new(n).color(if n.starts_with("error") { RED } else { AMBER }));
+            }
+            ui.separator();
+            for (i, s) in job.steps.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let (mark, color) = sign(&s.status, &s.conclusion);
+                    ui.label(egui::RichText::new(mark).color(color));
+                    // Steps that did not begin have nothing to show.
+                    let begun = s.started > 0.0;
+                    let name = egui::Button::selectable(i == detail.step, &s.name);
+                    if ui.add_enabled(begun, name).clicked() {
+                        next = Look { run: run.id, job: Some(detail.job), step: Some(i) };
+                    }
+                    ui.label(dim(took(s.started, s.completed)).small());
+                });
+            }
+            if job.steps.is_empty() {
+                ui.label(dim("Waits for its turn."));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let name = job.steps.get(detail.step).map_or("", |s| s.name.as_str());
+                ui.label(title(format!("Log: {name}")));
+                if look.step.is_some() || look.job.is_some() {
+                    if ui.small_button("Follow what runs").on_hover_text("Go to the step that is running, or that failed").clicked() {
+                        next = Look { run: run.id, ..Default::default() };
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Copy log").clicked() {
+                        ui.ctx().copy_text(detail.log.clone());
+                    }
+                });
+            });
+            let whole = format!("gh run view {} -R {LOCAL_OWNER}/{} --log", run.id, r.name);
+            if detail.cut {
+                ui.label(dim("Only the end is shown. All of it, when the run is over:"));
+                copy_line(ui, &whole, &whole);
+            }
+            let lines: Vec<&str> = detail.log.lines().collect();
+            egui::Frame::new().fill(DEEP).corner_radius(4).inner_margin(8).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let height = ui.text_style_height(&egui::TextStyle::Monospace);
+                // Stays at the end while more comes in, until one scrolls up.
+                let area = egui::ScrollArea::both().id_salt((run.id, detail.job, detail.step)).max_height(280.0).auto_shrink([false, true]).stick_to_bottom(true);
+                area.show_rows(ui, height, lines.len().max(1), |ui, range| {
+                    if lines.is_empty() {
+                        ui.label(dim("No output yet."));
+                    }
+                    for l in lines.get(range).unwrap_or_default() {
+                        let color = if l.contains("##[error]") || l.starts_with("error") || l.contains("FAILED") { RED } else { TEXT };
+                        ui.add(egui::Label::new(mono(*l).color(color)).extend());
+                    }
+                });
+            });
+            if !detail.artifacts.is_empty() {
+                ui.label(dim(format!("Artifacts: {}. Get them with:", detail.artifacts.join(", "))));
+                let get = format!("gh run download {} -R {LOCAL_OWNER}/{}", run.id, r.name);
+                copy_line(ui, &get, &get);
+            }
+        });
+        if std::mem::take(&mut self.show_run) {
+            frame.response.scroll_to_me(Some(Align::TOP));
+        }
+        if next != look {
+            self.open_run(Some(next));
+        }
+    }
+}
+
+/// A mark for how a job or step stands.
+fn sign(status: &str, conclusion: &str) -> (&'static str, egui::Color32) {
+    match (status, conclusion) {
+        ("in_progress", _) => ("●", AMBER),
+        ("completed", "success") => ("✔", GREEN),
+        ("completed", "failure") => ("✖", RED),
+        ("completed", _) => ("–", DIM),
+        _ => ("○", DIM),
+    }
+}
+
+fn took(started: f64, completed: f64) -> String {
+    if started <= 0.0 {
+        return String::new();
+    }
+    let s = (if completed > 0.0 { completed } else { glp_core::now() } - started).max(0.0) as u64;
+    if s < 60 { format!("{s} s") } else { format!("{} min {} s", s / 60, s % 60) }
 }
 
 /// The folder someone works in, and what is not in the repository yet.

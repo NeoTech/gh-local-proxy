@@ -41,6 +41,10 @@ pub struct App {
     pub adopting: Option<(PathBuf, String)>,
     /// The local repository about to go to GitHub, and how.
     pub sending: Option<(String, glp_core::PushAll)>,
+    /// The workflow run that is open, and what of it.
+    pub look: Option<glp_core::Look>,
+    /// Bring it into view once it is there.
+    pub show_run: bool,
     /// A folder dialog to open, and the one that is open.
     pub pick: Option<Pick>,
     picking: Option<(Pick, Receiver<Option<PathBuf>>)>,
@@ -63,6 +67,7 @@ pub struct Model {
     pub offline: bool,
     pub items: BTreeMap<u64, Exchange>,
     pub details: HashMap<u64, Result<Box<Detail>, String>>,
+    pub run: Option<(glp_core::Look, Result<Box<glp_core::RunDetail>, String>)>,
     pub route: Option<PathBuf>,
     pub git_port: Option<u16>,
     pub problem: Option<String>,
@@ -106,6 +111,7 @@ impl Model {
                 self.items.retain(|_, e| !matches!(e.phase, Phase::Held | Phase::Throttled | Phase::Sent));
             }
             News::Detail(id, d) => drop(self.details.insert(id, d)),
+            News::Run(at, r) => self.run = Some((at, r)),
             News::Route(r) => self.route = r,
             News::RouteGit(p) => self.git_port = p,
             News::Problem(p) => self.problem = Some(p),
@@ -125,6 +131,8 @@ impl App {
             new_repo: String::new(),
             adopting: None,
             sending: None,
+            look: None,
+            show_run: false,
             pick: None,
             picking: None,
             // Pictures for checking the look need no icon.

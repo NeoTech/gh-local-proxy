@@ -111,7 +111,16 @@ enum Repo {
     /// Take one off the list that was a bare repository already. Its folder stays
     Forget { name: String },
     /// Let its workflows run on this computer, or stop that
-    Workflows { name: String, switch: Switch },
+    Workflows {
+        name: String,
+        switch: Switch,
+        /// Only this workflow file, such as build.yml
+        #[arg(long)]
+        file: Option<String>,
+        /// Whether that file's gh may use your GitHub login, instead of whether it runs
+        #[arg(long, requires = "file")]
+        login: bool,
+    },
     /// Stop a workflow run
     StopRun { id: u64 },
 }
@@ -380,7 +389,18 @@ fn repos(c: &mut Client, repo: Repo, json: bool, done: impl Fn(&str)) -> Result<
             c.run(Command::Forget(name))?;
             done("Taken off the list. Its folder is still there.");
         }
-        Repo::Workflows { name, switch } => {
+        Repo::Workflows { name, switch, file: Some(file), login } => {
+            let on = switch == Switch::On;
+            let how = if login { glp_core::FlowChange { file, login: Some(on), on: None } } else { glp_core::FlowChange { file, on: Some(on), login: None } };
+            c.run(Command::Workflow { repo: name, how })?;
+            done(match (login, on) {
+                (false, true) => "This workflow is on.",
+                (false, false) => "This workflow is off.",
+                (true, true) => "gh in this workflow can do on GitHub whatever you can now.",
+                (true, false) => "gh in this workflow reaches only this computer.",
+            });
+        }
+        Repo::Workflows { name, switch, .. } => {
             let on = switch == Switch::On;
             c.run(Command::Workflows { repo: name, on })?;
             done(if on { "Workflows run after the next push. They can do whatever you can on this computer." } else { "Workflows are off." });

@@ -243,7 +243,7 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
         return Ok(answer(StatusCode::BAD_REQUEST, "The request names no valid host."));
     }
 
-    let (body, mut stream) = match incoming.size_hint().exact() {
+    let (body, stream) = match incoming.size_hint().exact() {
         Some(n) if n <= BUFFER => (incoming.collect().await?.to_bytes(), None),
         // `gh api --input -` does not say how much it sends.
         None if origin.client.is_none() && glp_core::classify::is_local(&path, b"") => {
@@ -251,6 +251,62 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
         }
         _ => (Bytes::new(), Some(incoming)),
     };
+    let asked = Asked { begun, parts, host, path, method, stream };
+    let mix = (origin.client.is_none() && asked.path == "/graphql").then(|| crate::gql::halves(&body)).flatten();
+    match mix {
+        Some(m) => mixed(state, origin, asked, m).await,
+        None => one(state, origin, asked, body).await,
+    }
+}
+
+/// A request that was taken in.
+struct Asked {
+    begun: Instant,
+    parts: hyper::http::request::Parts,
+    host: String,
+    path: String,
+    method: hyper::Method,
+    /// Its body, when that is too large to hold.
+    stream: Option<Incoming>,
+}
+
+/// Asks here and at GitHub, and makes one answer of it.
+async fn mixed(state: Arc<State>, origin: Origin, asked: Asked, m: crate::gql::Halves) -> Result<Response<Body>, Error> {
+    let near = crate::local::gh(&state, "POST".into(), "/graphql".into(), String::new(), m.here.into(), true).await;
+    let near: serde_json::Value = serde_json::from_slice(&near.body).unwrap_or_default();
+    let (mut head, body) = one(state, origin, asked, m.github.into()).await?.into_parts();
+    let body = body.collect().await?.to_bytes();
+    let mut all: serde_json::Value = match head.status {
+        StatusCode::OK => serde_json::from_slice(&unzip(&head.headers, &body)).unwrap_or_default(),
+        // No internet. gh goes on with those that were found.
+        StatusCode::BAD_GATEWAY => {
+            let errors: Vec<_> = m.keys.iter().map(|k| serde_json::json!({ "type": "NOT_FOUND", "path": [k], "message": "GitHub cannot be reached" })).collect();
+            let none: serde_json::Map<_, _> = m.keys.iter().map(|k| (k.clone(), serde_json::Value::Null)).collect();
+            serde_json::json!({ "data": none, "errors": errors })
+        }
+        _ => return Ok(Response::from_parts(head, full(body))),
+    };
+    if !all["data"].is_object() {
+        all["data"] = serde_json::json!({});
+    }
+    for (k, v) in near["data"].as_object().into_iter().flatten() {
+        all["data"][k] = v.clone();
+    }
+    if let Some(more) = near["errors"].as_array() {
+        let mut errors = all["errors"].as_array().cloned().unwrap_or_default();
+        errors.extend(more.iter().cloned());
+        all["errors"] = errors.into();
+    }
+    head.status = StatusCode::OK;
+    for name in [header::CONTENT_ENCODING, header::CONTENT_LENGTH, header::ETAG] {
+        head.headers.remove(name);
+    }
+    head.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    Ok(Response::from_parts(head, full(all.to_string())))
+}
+
+async fn one(state: Arc<State>, origin: Origin, asked: Asked, body: Bytes) -> Result<Response<Body>, Error> {
+    let Asked { begun, mut parts, host, path, method, mut stream } = asked;
     let class = classify(method.as_str(), &host, &path, &body);
     let auth = text(&parts.headers, "authorization").to_owned();
     let who = hash(&[auth.as_bytes()]);
@@ -312,6 +368,18 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
     let general = here && api_general(&method, &path, &body);
     if about_local || (general && origin.caller.local) {
         return Ok(local(&state, entry, method.as_str(), &path, &parts.headers, body).await);
+    }
+
+    // A workflow has no login of its own on GitHub, but may be lent one.
+    let (mut who, mut account) = (who, account);
+    if let Some(run) = crate::runs::who_asks(&auth).filter(|_| here && class.resource != "none" || here && host == "uploads.github.com") {
+        let token = match crate::runs::login(&state, run).await {
+            Ok(t) => format!("token {t}"),
+            Err(e) => return Ok(entry.fail(StatusCode::FORBIDDEN, &e)),
+        };
+        who = hash(&[token.as_bytes()]);
+        account = who[..3].iter().map(|b| format!("{b:02x}")).collect();
+        parts.headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&token)?);
     }
 
     // Same question, same credential, same format.
@@ -596,7 +664,8 @@ fn api_general(method: &hyper::Method, path: &str, body: &[u8]) -> bool {
 async fn local(state: &Arc<State>, mut entry: Entry, method: &str, path: &str, headers: &HeaderMap, body: Bytes) -> Response<Body> {
     let accept = text(headers, "accept").to_owned();
     // Workflows sign in with a token of their own.
-    let quiet = text(headers, "authorization").ends_with(crate::runs::TOKEN);
+    let quiet = text(headers, "authorization").to_owned();
+    let quiet = crate::runs::who_asks(&quiet).is_some();
     let a = crate::local::gh(state, method.to_owned(), path.to_owned(), accept, body.clone(), quiet).await;
     // Changes name their target by id, which starts with the repository.
     let named = String::from_utf8_lossy(&body);

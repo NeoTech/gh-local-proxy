@@ -12,9 +12,36 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// What workflows get as their GitHub token. It opens nothing on GitHub, and
-/// tells the daemon that a change comes from a workflow.
-pub const TOKEN: &str = "gh-local-proxy-run";
+/// What workflows get as their GitHub token, with the run's number behind it. It
+/// opens nothing on GitHub, and tells the daemon that a change comes from a
+/// workflow, and from which.
+const TOKEN: &str = "gh-local-proxy-run-";
+
+/// The run that signs in with this.
+pub fn who_asks(authorization: &str) -> Option<u64> {
+    authorization.rsplit(' ').next()?.strip_prefix(TOKEN)?.parse().ok()
+}
+
+/// The person's own login, for a run that may use it. The workflow never sees it.
+pub async fn login(state: &State, id: u64) -> Result<String, String> {
+    {
+        let forge = state.forge();
+        let run = forge.run(id).map_err(|_| "this workflow run is not known.".to_owned())?;
+        let repo = forge.repo(&run.repo).map_err(|e| e.text)?;
+        if run.done() {
+            return Err("this workflow run is over.".into());
+        }
+        if !repo.trusted.contains(&run.path) {
+            return Err(format!("{} may not use your GitHub login. You can allow it under Local repositories in the app.", run.path));
+        }
+    }
+    let mut cmd = tokio::process::Command::new("gh");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // no console window
+    let said = crate::git::run(cmd.args(["auth", "token", "--hostname", "github.com"])).await;
+    let token = said.map(|t| String::from_utf8_lossy(&t).trim().to_owned()).unwrap_or_default();
+    if token.is_empty() { Err("gh is not signed in. Run gh auth login.".into()) } else { Ok(token) }
+}
 /// Kept per repository.
 const KEEP: usize = 50;
 
@@ -100,6 +127,10 @@ pub struct Run {
 }
 
 impl Run {
+    pub fn token(&self) -> String {
+        format!("{TOKEN}{}", self.id)
+    }
+
     pub fn job_id(&self, index: usize) -> u64 {
         self.id * 1000 + index as u64
     }
@@ -127,13 +158,13 @@ impl Run {
             "run_number": self.number.to_string(), "run_attempt": self.attempt.to_string(), "workflow": self.workflow,
             "workflow_ref": format!("{repo}/{}@{}", self.path, self.git_ref), "workflow_sha": self.sha, "head_ref": self.head,
             "base_ref": self.base, "server_url": "https://github.com", "api_url": "https://api.github.com",
-            "graphql_url": "https://api.github.com/graphql", "token": TOKEN, "secret_source": "None",
+            "graphql_url": "https://api.github.com/graphql", "token": self.token(), "secret_source": "None",
         })
     }
 
     /// The contexts that are the same for the whole run.
     pub fn root(&self) -> Value {
-        json!({ "github": self.github(), "inputs": self.inputs, "vars": {}, "secrets": { "GITHUB_TOKEN": TOKEN } })
+        json!({ "github": self.github(), "inputs": self.inputs, "vars": {}, "secrets": { "GITHUB_TOKEN": self.token() } })
     }
 }
 
@@ -436,6 +467,72 @@ pub fn summary(r: &Run) -> LocalRun {
     }
 }
 
+/// How much of a log is shown.
+const LOG: u64 = 128 << 10;
+
+/// Where to look: what goes on now, else what failed, else the last of it.
+fn interesting<'a>(all: impl Iterator<Item = (&'a str, &'a str)>) -> Option<usize> {
+    let all: Vec<_> = all.collect();
+    let going = all.iter().position(|s| s.0 == "in_progress");
+    going.or_else(|| all.iter().position(|s| s.1 == "failure"))
+}
+
+/// A run for the app, with the end of one log.
+pub fn look(state: &State, at: glp_core::Look) -> Res<glp_core::RunDetail> {
+    let run = state.forge().run(at.run)?;
+    let job = at.job.or_else(|| interesting(run.jobs.iter().map(|j| (&*j.status, &*j.conclusion)))).unwrap_or(0);
+    let steps = run.jobs.get(job).map(|j| &j.steps[..]).unwrap_or_default();
+    // The very last one only cleans up.
+    let step = at.step.or_else(|| interesting(steps.iter().map(|s| (&*s.status, &*s.conclusion)))).unwrap_or(steps.len().saturating_sub(2));
+    let (log, cut) = tail(&log_file(&state.home, &run, job, step + 1)).unwrap_or_default();
+    let jobs = run.jobs.iter().map(|j| glp_core::RunJob {
+        name: j.name.clone(),
+        status: j.status.clone(),
+        conclusion: j.conclusion.clone(),
+        started: j.started,
+        completed: j.completed,
+        notes: j.notes.iter().map(|n| format!("{}: {}", n.level, n.message)).collect(),
+        steps: j
+            .steps
+            .iter()
+            .map(|s| glp_core::RunStep { name: s.name.clone(), status: s.status.clone(), conclusion: s.conclusion.clone(), started: s.started, completed: s.completed })
+            .collect(),
+    });
+    let jobs = jobs.collect();
+    let artifacts = run.artifacts.iter().map(|a| a.name.clone()).collect();
+    Ok(glp_core::RunDetail { id: run.id, status: run.status, conclusion: run.conclusion, jobs, artifacts, job, step, log, cut })
+}
+
+fn tail(path: &Path) -> std::io::Result<(String, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let cut = size > LOG;
+    if cut {
+        f.seek(SeekFrom::Start(size - LOG))?;
+    }
+    let mut raw = Vec::new();
+    f.take(LOG).read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    // Not half a line at the top.
+    let text = if cut { text.split_once('\n').map_or("", |(_, t)| t) } else { &text };
+    // Marks for GitHub's page, which folds what is between them.
+    let lines = text.lines().map(plain).filter(|l| l != "##[endgroup]");
+    Ok((lines.map(|l| l.strip_prefix("##[group]").map_or(l.clone(), str::to_owned)).collect::<Vec<_>>().join("\n"), cut))
+}
+
+/// Without the time in front, and without colour codes.
+fn plain(line: &str) -> String {
+    let stamp = |t: &str| t.len() >= 20 && t.as_bytes()[4] == b'-' && t.as_bytes()[10] == b'T' && t.ends_with('Z');
+    let mut rest = line.split_once(' ').filter(|(t, _)| stamp(t)).map_or(line, |(_, l)| l);
+    let mut out = String::with_capacity(rest.len());
+    while let Some((before, code)) = rest.split_once("\x1b[") {
+        out.push_str(before);
+        rest = code.find(|c: char| c.is_ascii_alphabetic()).map_or("", |i| &code[i + 1..]);
+    }
+    (out + rest).replace('\t', "    ")
+}
+
 fn refs(dir: &Path) -> BTreeMap<String, String> {
     let list = git(dir, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"]).unwrap_or_default();
     list.lines().filter_map(|l| l.split_once(' ')).map(|(n, o)| (n.to_owned(), o.to_owned())).collect()
@@ -485,6 +582,39 @@ pub fn clean_up(state: &State) {
     let _ = std::fs::remove_dir_all(state.home.join("work"));
 }
 
+/// The workflow files of a repository, and what they may do.
+pub fn flows(forge: &Forge, repo: &Repo) -> Vec<glp_core::LocalFlow> {
+    let all = api(forge).workflows(repo).into_iter();
+    all.map(|(path, name)| glp_core::LocalFlow { on: !repo.stopped.contains(&path), login: repo.trusted.contains(&path), path, name }).collect()
+}
+
+/// Changes what one workflow may do.
+pub fn change(state: &State, name: &str, how: &glp_core::FlowChange) -> Result<(), String> {
+    let forge = state.forge();
+    let mut repo = forge.repo(name).map_err(|e| e.text)?;
+    let hit = |f: &glp_core::LocalFlow| f.path == how.file || f.path.rsplit('/').next() == Some(&how.file);
+    let path = flows(&forge, &repo).into_iter().find(hit).ok_or(format!("There is no workflow file {}.", how.file))?.path;
+    if let Some(on) = how.on {
+        repo.stopped.retain(|p| *p != path);
+        if !on {
+            repo.stopped.push(path.clone());
+        }
+    }
+    if let Some(login) = how.login {
+        repo.trusted.retain(|p| *p != path);
+        if login {
+            repo.trusted.push(path.clone());
+        }
+    }
+    forge.save_repo(&repo).map_err(|e| e.text)?;
+    let open: Vec<u64> = forge.runs(name).unwrap_or_default().iter().filter(|r| !r.done() && r.path == path).map(|r| r.id).collect();
+    drop(forge);
+    if how.on == Some(false) {
+        open.into_iter().for_each(|id| crate::runner::cancel(state, id));
+    }
+    Ok(())
+}
+
 pub fn switch(state: &State, name: &str, on: bool) -> Result<(), String> {
     let forge = state.forge();
     let mut repo = forge.repo(name).map_err(|e| e.text)?;
@@ -496,4 +626,17 @@ pub fn switch(state: &State, name: &str, on: bool) -> Result<(), String> {
         open.into_iter().for_each(|id| crate::runner::cancel(state, id));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn logs_are_shown_without_times_and_colours() {
+        assert_eq!(super::plain("2026-12-23T22:22:15.9541634Z \x1b[1m\x1b[32m   Compiling\x1b[0m glp"), "   Compiling glp");
+        assert_eq!(super::plain("no time here"), "no time here");
+        let look = |all: &[(&str, &str)]| super::interesting(all.iter().copied());
+        assert_eq!(look(&[("completed", "failure"), ("in_progress", "")]), Some(1));
+        assert_eq!(look(&[("completed", "success"), ("completed", "failure")]), Some(1));
+        assert_eq!(look(&[("completed", "success")]), None);
+    }
 }

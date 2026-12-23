@@ -1096,7 +1096,7 @@ impl Api<'_> {
     }
 
     /// Workflow files on the default branch, and those that only ran elsewhere.
-    fn workflows(&self, r: &Repo) -> Vec<(String, String)> {
+    pub fn workflows(&self, r: &Repo) -> Vec<(String, String)> {
         let name = |(path, source): (String, String)| {
             let n = crate::flow::read(&path, &source).map_or(path.clone(), |f| f.name);
             (path, n)

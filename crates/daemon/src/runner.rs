@@ -2,7 +2,7 @@
 
 use crate::expr::{self, Scope, Status};
 use crate::flow::{self, Flow};
-use crate::runs::{Artifact, Job, Note, Run, Step, TOKEN, edit, folder, log_file};
+use crate::runs::{Artifact, Job, Note, Run, Step, edit, folder, log_file};
 use crate::state::State;
 use crate::tree::Tree;
 use glp_core::{LOCAL_OWNER, now};
@@ -755,7 +755,7 @@ impl Work<'_> {
         cmd.env("RUNNER_ENVIRONMENT", "self-hosted").env("RUNNER_ARCH", expr::text(&self.root["runner"]["arch"]));
         cmd.env("RUNNER_TEMP", slashes(&self.temp)).env("RUNNER_TOOL_CACHE", slashes(&self.temp));
         // gh would otherwise act on GitHub as the person who is signed in.
-        cmd.env("GH_TOKEN", TOKEN).env("GH_REPO", format!("{LOCAL_OWNER}/{}", self.all.run.repo)).env("GH_PROMPT_DISABLED", "1");
+        cmd.env("GH_TOKEN", self.all.run.token()).env("GH_REPO", format!("{LOCAL_OWNER}/{}", self.all.run.repo)).env("GH_PROMPT_DISABLED", "1");
         // Marks pushes to local repositories, so that they start nothing.
         cmd.env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", format!("http.http://github.com/{LOCAL_OWNER}/.extraHeader"))
@@ -803,7 +803,7 @@ impl Work<'_> {
 
     async fn start(&self, mut cmd: Command, paper: &Arc<Paper>, limits: &Limits<'_>) -> Result<End, String> {
         #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // no console window
+        cmd.creation_flags(0x0800_0000 | 0x4000); // no console window, and other programs go first
         #[cfg(unix)]
         cmd.process_group(0);
         // One pipe for both, so that lines keep their order.

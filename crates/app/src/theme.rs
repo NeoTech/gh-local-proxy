@@ -27,6 +27,8 @@ fn fonts() -> FontDefinitions {
         defs.font_data.insert(name.into(), Arc::new(FontData::from_owned(data)));
         defs.families.entry(family).or_default().insert(0, name.into());
     };
+    // Each one goes before the last, so the main one comes at the end.
+    add(FontFamily::Proportional, "symbols", "seguisym.ttf");
     add(FontFamily::Proportional, "ui", "segoeui.ttf");
     add(FontFamily::Monospace, "mono", "consola.ttf");
     add(FontFamily::Monospace, "mono2", "CascadiaMono.ttf");

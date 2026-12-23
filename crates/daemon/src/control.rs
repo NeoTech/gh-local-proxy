@@ -140,6 +140,27 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Response<Body> {
             }
             Err(e) => reply(StatusCode::BAD_REQUEST, e),
         },
+        ("POST", ["local", name, "workflow"]) => {
+            let Ok(body) = Limited::new(req.into_body(), 64 << 10).collect().await else {
+                return reply(StatusCode::BAD_REQUEST, "Unreadable".into());
+            };
+            let how = serde_json::from_slice(&body.to_bytes()).map_err(|e| e.to_string());
+            match how.and_then(|how| crate::runs::change(&state, name, &how)) {
+                Ok(()) => {
+                    crate::local::look(&state, name).await;
+                    ok()
+                }
+                Err(e) => reply(StatusCode::BAD_REQUEST, e),
+            }
+        }
+        ("GET", ["run", id, job, step]) => {
+            // A dash leaves the choice to us.
+            let at = glp_core::Look { run: id.parse().unwrap_or(0), job: job.parse().ok(), step: step.parse().ok() };
+            match crate::runs::look(&state, at) {
+                Ok(r) => reply(StatusCode::OK, serde_json::to_string(&r).unwrap()),
+                Err(e) => reply(StatusCode::NOT_FOUND, e.text),
+            }
+        }
         ("POST", ["run", id, "cancel"]) => {
             crate::runner::cancel(&state, id.parse().unwrap_or(0));
             ok()

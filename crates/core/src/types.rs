@@ -304,6 +304,9 @@ pub struct LocalRepo {
     /// Newest first.
     #[serde(default)]
     pub runs: Vec<LocalRun>,
+    /// Its workflow files.
+    #[serde(default)]
+    pub flows: Vec<LocalFlow>,
     /// The project folder it was made from.
     #[serde(default)]
     pub project: Option<Project>,
@@ -375,6 +378,75 @@ pub struct LocalRun {
     pub conclusion: String,
     pub started: f64,
     pub updated: f64,
+}
+
+/// A workflow file of a local repository.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LocalFlow {
+    pub path: String,
+    pub name: String,
+    /// Starts by itself, as long as the repository runs workflows at all.
+    pub on: bool,
+    /// Its gh may act on GitHub as the person who is signed in.
+    pub login: bool,
+}
+
+/// Changes what a workflow may do. What is not given stays.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowChange {
+    /// Its path, or only the name of the file.
+    pub file: String,
+    pub on: Option<bool>,
+    pub login: Option<bool>,
+}
+
+/// A look into a run, with the end of one step's log.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunDetail {
+    pub id: u64,
+    pub status: String,
+    pub conclusion: String,
+    pub jobs: Vec<RunJob>,
+    pub artifacts: Vec<String>,
+    /// What the log is of, as places in the lists.
+    pub job: usize,
+    pub step: usize,
+    pub log: String,
+    /// The log is longer and only its end is here.
+    pub cut: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunJob {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub started: f64,
+    pub completed: f64,
+    /// Errors and warnings.
+    pub notes: Vec<String>,
+    pub steps: Vec<RunStep>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunStep {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub started: f64,
+    pub completed: f64,
+}
+
+/// What to look at. The daemon picks what is of interest now if not given.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Look {
+    pub run: u64,
+    pub job: Option<usize>,
+    pub step: Option<usize>,
 }
 
 /// An issue or pull request of a local repository.

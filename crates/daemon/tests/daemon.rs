@@ -99,10 +99,22 @@ struct Daemon {
     control: Control,
 }
 
+/// Free of what the tests themselves run in, which can be a workflow of ours.
+fn program(name: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut c = Command::new(name);
+    for k in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GH_REPO"] {
+        c.env_remove(k);
+    }
+    c
+}
+
 impl Daemon {
     fn start(name: &str, upstream: &str, change: impl FnOnce(&mut Settings)) -> Self {
         // Socket paths have a length limit, so stay close to the root.
         let home = std::env::temp_dir().join(format!("glp-{}-{name}", std::process::id()));
+        // The daemon looks at the folder of who asks. The project's own may
+        // belong to a local repository.
+        std::env::set_current_dir(std::env::temp_dir()).unwrap();
         std::fs::create_dir_all(&home).unwrap();
         let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let mut settings = Settings { port: free(), ..Default::default() };
@@ -114,7 +126,7 @@ impl Daemon {
 
     fn run(home: PathBuf, upstream: &str) -> Self {
         let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let child = Command::new(proxyd())
+        let child = program(proxyd())
             .env("GH_LOCAL_PROXY_HOME", &home)
             .env("GH_LOCAL_PROXY_CONTROL_PORT", free().to_string())
             .env("GH_LOCAL_PROXY_UPSTREAM", upstream)
@@ -382,13 +394,13 @@ impl<'a> Work<'a> {
     }
 
     fn proxyd(&self, what: &str) {
-        let mut c = Command::new(proxyd());
+        let mut c = program(proxyd());
         c.arg(what).env("GH_LOCAL_PROXY_HOME", &self.0.home).env("GH_CONFIG_DIR", self.0.home.join("gh"));
         assert!(c.env("GIT_CONFIG_GLOBAL", self.0.home.join("gitconfig")).status().unwrap().success());
     }
 
     fn command(&self, dir: &str, args: &[&str]) -> Command {
-        let mut c = Command::new("git");
+        let mut c = program("git");
         c.args(args)
             .current_dir(self.0.home.join(dir))
             .env("GIT_CONFIG_GLOBAL", self.0.home.join("gitconfig"))
@@ -706,7 +718,7 @@ impl<'a> Gh<'a> {
 
     fn try_gh(&self, args: &[&str]) -> (bool, String) {
         let home = &self.0.0.home;
-        let mut c = Command::new("gh");
+        let mut c = program("gh");
         c.args(args).current_dir(home.join("project")).stdin(Stdio::null());
         c.env("GH_CONFIG_DIR", home.join("gh")).env("GIT_CONFIG_GLOBAL", home.join("gitconfig")).env("GIT_CONFIG_NOSYSTEM", "1");
         c.env("GH_TOKEN", "not-a-real-token").env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env_remove("GH_REPO");
@@ -855,7 +867,7 @@ fn issues_survive_a_restart_and_general_questions_go_to_github() {
     std::fs::remove_file(d.home.join("gh.sock")).unwrap();
     let port = d.control.port.to_string();
     // This time without a GitHub to reach.
-    d.child = Command::new(proxyd())
+    d.child = program(proxyd())
         .env("GH_LOCAL_PROXY_HOME", &d.home)
         .env("GH_LOCAL_PROXY_CONTROL_PORT", port)
         .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
@@ -976,8 +988,14 @@ jobs:
     assert_eq!(jobs("[.jobs[].conclusion]|join(\",\")"), "success,failure,skipped");
     assert_eq!(jobs("[.jobs[1].steps[].conclusion]|join(\",\")"), "success,failure,skipped,success,success");
     let log = g.gh(&["run", "view", &id, "--log"]);
-    assert!(log.contains("a *** b [gh-local-proxy-run] []") && log.contains("tidy kept") && !log.contains("never\n"), "{log}");
+    assert!(log.contains(&format!("a *** b [gh-local-proxy-run-{id}] []")) && log.contains("tidy kept") && !log.contains("never\n"), "{log}");
     assert!(g.gh(&["run", "view", &id, "--log-failed"]).contains("exit code 1"));
+    // The app looks at what failed, or at what one picks.
+    let look = |at: &str| serde_json::from_str::<glp_core::RunDetail>(&d.ask(&format!("GET /run/{id}/{at}"), "").1).unwrap();
+    let r = look("-/-");
+    assert_eq!((r.job, r.step, r.jobs.len()), (1, 1, 3));
+    assert!(r.log.contains("Broken here") && r.jobs[1].notes[0].contains("Broken here"), "{r:?}");
+    assert!(look("0/1").log.contains("a *** b"));
     assert!(g.gh(&["run", "view", &id]).contains("Broken here"));
     g.gh(&["run", "rerun", &id, "--failed"]);
     g.gh(&["run", "watch", &id, "--exit-status", "-i", "1"]);
@@ -1058,7 +1076,7 @@ jobs:
     // Elsewhere only a service manager can do that.
     assert!(!cfg!(windows) || !alive(&beat), "the programs outlived the daemon");
     std::fs::remove_file(d.home.join("gh.sock")).unwrap();
-    d.child = Command::new(proxyd())
+    d.child = program(proxyd())
         .env("GH_LOCAL_PROXY_HOME", &d.home)
         .env("GH_LOCAL_PROXY_CONTROL_PORT", d.control.port.to_string())
         .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
@@ -1217,7 +1235,7 @@ fn again(d: &mut Daemon) {
     d.child.kill().unwrap();
     d.child.wait().unwrap();
     std::fs::remove_file(d.home.join("gh.sock")).unwrap();
-    d.child = Command::new(proxyd())
+    d.child = program(proxyd())
         .env("GH_LOCAL_PROXY_HOME", &d.home)
         .env("GH_LOCAL_PROXY_CONTROL_PORT", d.control.port.to_string())
         .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
@@ -1480,7 +1498,7 @@ struct Hub {
 
 impl Hub {
     fn git(&self, args: &[&str]) -> bool {
-        let mut c = Command::new("git");
+        let mut c = program("git");
         c.args(args).env("GIT_CONFIG_GLOBAL", self.dir.join("none")).env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_CONFIG_PARAMETERS");
         c.stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success()
     }
@@ -1520,7 +1538,7 @@ impl Hub {
                 let mut i = b.clone();
                 (i["number"], i["state"], i["merged"]) = ((self.items.len() + 1).into(), "open".into(), false.into());
                 if *kind == "pulls" {
-                    let out = Command::new("git").args(["--git-dir", &git, "rev-parse", "-q", "--verify", b["head"].as_str().unwrap()]).output().unwrap();
+                    let out = program("git").args(["--git-dir", &git, "rev-parse", "-q", "--verify", b["head"].as_str().unwrap()]).output().unwrap();
                     if !out.status.success() {
                         return (422, json!({ "message": "head is missing" }));
                     }
@@ -1676,4 +1694,53 @@ fn work_done_here_is_played_back_to_github() {
     w.commit("ours");
     w.git(&["push", "-q", "origin", "main"]);
     assert!(push_all(&d, "{}").unwrap().contains("did not take it"));
+}
+
+#[test]
+fn one_question_about_local_and_github_repositories() {
+    let (url, seen) = github(|_, _, _| (200, String::new(), br#"{"data":{"viewer":{"login":"real"},"b":{"name":"r"}}}"#.to_vec()));
+    let d = Daemon::start("mixed", &url, |_| {});
+    d.ask("POST /local/w", "");
+    let query = r#"{"query":"fragment repo on Repository{name} query N{viewer{login} a: repository(owner: \"local.pc\", name: \"w\"){...repo} b: repository(owner: \"o\", name: \"r\"){...repo}}"}"#;
+    let ask = || serde_json::from_slice::<serde_json::Value>(&d.send("POST /graphql", query).body).unwrap();
+    let v = ask();
+    assert_eq!((&v["data"]["a"]["name"], &v["data"]["b"]["name"], &v["data"]["viewer"]["login"]), (&"w".into(), &"r".into(), &"real".into()), "{v}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // And without internet.
+    let d = Daemon::start("mixedoff", "http://127.0.0.1:1", |_| {});
+    d.ask("POST /local/w", "");
+    let v: serde_json::Value = serde_json::from_slice(&d.send("POST /graphql", query).body).unwrap();
+    assert!(v["data"]["a"]["name"] == "w" && v["data"]["b"].is_null() && v["errors"][0]["type"] == "NOT_FOUND", "{v}");
+}
+
+#[test]
+fn single_workflows_can_be_off_or_use_the_login() {
+    let (url, seen) = github(|_, _, _| (200, String::new(), br#"{"name":"from github"}"#.to_vec()));
+    let d = Daemon::start("flowone", &url, |_| {});
+    // This one is about asking GitHub.
+    let g = Gh::new(&d, Default::default());
+    g.with_flow(true, "on: push\njobs: {a: {runs-on: x, steps: [{run: 'gh api repos/o/r'}]}}");
+    let calls = || seen.lock().unwrap().iter().filter(|s| format!("{s:?}").contains("/repos/o/r")).count();
+    // Its own token opens nothing on GitHub.
+    let (id, how) = g.ended();
+    assert_eq!((how.as_str(), calls()), ("failure", 0));
+    assert!(g.gh(&["run", "view", &id, "--log"]).contains("may not use your GitHub login"));
+    let set = |how: &str| assert_eq!(d.ask("POST /local/w/workflow", how).0, 200);
+    set(r#"{"file":"w.yml","login":true}"#);
+    g.push("Again");
+    let (id, how) = g.ended();
+    let log = g.gh(&["run", "view", &id, "--log"]);
+    assert!(how == "success" && log.contains("from github") && !log.contains("not-a-real-token"), "{log}");
+    assert_eq!(calls(), 1);
+    // The run is over, and so is what it may do.
+    let mut s = UnixStream::connect(d.home.join("gh.sock")).unwrap();
+    s.write_all(format!("GET /repos/o/r HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token gh-local-proxy-run-{id}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+    assert!(read_message(&mut BufReader::new(s)).unwrap().0.contains("403"));
+    let flow = d.state().local[0].flows[0].clone();
+    assert!(flow.on && flow.login && flow.path == ".github/workflows/w.yml");
+    set(r#"{"file":"w.yml","on":false}"#);
+    let before = g.runs().len();
+    g.push("Quiet");
+    assert_eq!(g.runs().len(), before);
+    assert_eq!(d.ask("POST /local/w/workflow", r#"{"file":"nope.yml","on":true}"#).0, 400);
 }

@@ -299,8 +299,6 @@ pub async fn look(state: &State, name: &str) {
         ask(&["symbolic-ref", "HEAD", &format!("refs/heads/{}", usual.unwrap_or(newest[0]))]).await;
     }
     let name = ask(&["config", "glp.name"]).await;
-    let files = ask(&["ls-tree", "--name-only", "HEAD", ".github/workflows/"]).await.unwrap_or_default();
-    let workflows = files.lines().filter(|f| f.ends_with(".yml") || f.ends_with(".yaml")).count();
     let newest = |i: usize| branches.first().and_then(|b| b.get(i)).copied().unwrap_or("");
     let branch = if branches.is_empty() { None } else { ask(&["symbolic-ref", "--short", "HEAD"]).await };
     let project = ask(&["config", "glp.project"]).await.filter(|p| !p.is_empty());
@@ -309,6 +307,7 @@ pub async fn look(state: &State, name: &str) {
     if let Err(e) = forge.begin_journal(&folder) {
         eprintln!("{folder}: {}", e.text);
     }
+    let flows = forge.repo(&folder).map(|r| crate::runs::flows(&forge, &r)).unwrap_or_default();
     let repo = LocalRepo {
         items: forge.summary(&folder),
         outbox: {
@@ -317,7 +316,8 @@ pub async fn look(state: &State, name: &str) {
             crate::play::outbox(state, &folder, upstream, public, &steps)
         },
         run_workflows: forge.repo(&folder).is_ok_and(|r| r.workflows),
-        workflows,
+        workflows: flows.len(),
+        flows,
         runs: forge.run_summary(&folder),
         name: name.unwrap_or_else(|| folder.clone()),
         path: dir.display().to_string(),

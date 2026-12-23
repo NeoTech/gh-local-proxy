@@ -1,5 +1,20 @@
 # Changes
 
+## 0.3.0
+
+- **Look into a workflow run.** Click a run in the app to see its jobs, steps and
+  log while it goes on.
+- **Switch single workflows on and off**, in the app or with
+  `glp repo workflows NAME off --file build.yml`.
+- **Publish from a local workflow.** A workflow can be allowed to use your GitHub
+  login, for example to create a release without GitHub Actions. Off by default.
+- `gh` works in projects that have both a local and a GitHub remote. It used to
+  say "cannot answer for local and GitHub repositories at once".
+- Programs that workflows start on Windows let your other programs go first.
+- `release.ps1` works from Git Bash, and when GitHub's ssh is slow to answer.
+
+Needs `git` and `gh`, and 64-bit Windows or 64-bit Linux with glibc 2.35 or newer.
+
 ## 0.2.0
 
 - **Pushes no longer wait.** `git push` is done at once. The push is kept on this

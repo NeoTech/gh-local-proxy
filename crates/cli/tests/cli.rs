@@ -24,6 +24,9 @@ impl Pc {
             .env("GH_CONFIG_DIR", self.home.join("gh"))
             .env("GIT_CONFIG_GLOBAL", self.home.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GH_REPO")
             .output()
             .unwrap();
         (out.status.success(), (String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr)).trim().to_owned())

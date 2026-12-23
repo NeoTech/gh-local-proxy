@@ -85,6 +85,75 @@ pub fn tokens(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// A question about local and GitHub repositories, taken apart.
+#[derive(Debug, PartialEq)]
+pub struct Halves {
+    pub here: String,
+    pub github: String,
+    /// The names of what GitHub is asked for.
+    pub keys: Vec<String>,
+}
+
+/// gh asks about every remote of a project in one query. None if this is not
+/// such a mix.
+pub fn halves(body: &[u8]) -> Option<Halves> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let text = body["query"].as_str().filter(|q| q.contains(glp_core::LOCAL_OWNER))?;
+    let t = tokens(text).ok()?;
+    let close = |open: usize| {
+        let mut depth = 0;
+        (open..t.len()).find(|i| {
+            depth += matches!(t[*i].as_str(), "(" | "{" | "[") as i32 - matches!(t[*i].as_str(), ")" | "}" | "]") as i32;
+            depth == 0
+        })
+    };
+    // Finds the only operation. With variables it is not one of these.
+    let (mut i, mut op) = (0, None);
+    while i < t.len() {
+        let kind = t[i].as_str();
+        let open = i + t[i..].iter().position(|w| w == "{")?;
+        match kind {
+            "fragment" => {}
+            "query" | "{" if op.is_none() && !t[i..open].contains(&"(".to_owned()) => op = Some(open),
+            _ => return None,
+        }
+        i = close(open)? + 1;
+    }
+    let (open, end) = (op?, close(op?)?);
+    let (mut local, mut far, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+    let mut mixed = false;
+    let mut i = open + 1;
+    while i < end {
+        let (start, key) = (i, t[i].clone());
+        if key == "..." {
+            return None;
+        }
+        i += if t[i + 1] == ":" { 2 } else { 0 };
+        let name = t[i].clone();
+        i += 1;
+        let args = i;
+        while matches!(t[i].as_str(), "(" | "{" | "@") {
+            i = if t[i] == "@" { i + 2 } else { close(i)? + 1 };
+        }
+        let owner = t[args..i].windows(3).find(|w| w[0] == "owner" && w[1] == ":").map(|w| w[2].trim_matches('"').to_ascii_lowercase());
+        if name == "repository" && owner.as_deref() == Some(glp_core::LOCAL_OWNER) {
+            local.extend(start..i);
+        } else {
+            mixed |= name == "repository";
+            keys.push(key);
+            far.extend(start..i);
+        }
+    }
+    if !mixed || local.is_empty() {
+        return None;
+    }
+    let with = |part: &[usize]| {
+        let all = (0..=open).chain(part.iter().copied()).chain(end..t.len());
+        json!({ "query": all.map(|i| t[i].as_str()).collect::<Vec<_>>().join(" ") }).to_string()
+    };
+    Some(Halves { here: with(&local), github: with(&far), keys })
+}
+
 struct Reader {
     t: Vec<String>,
     i: usize,
@@ -540,5 +609,24 @@ mod tests {
         let get = |q: &str| parse(q).unwrap().roots().iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(get("query{viewer{login} A: __type(name:\"X\"){name}}"), ["viewer", "__type"]);
         assert_eq!(get("mutation{viewer{x}}"), ["?"]);
+    }
+
+    #[test]
+    fn questions_about_both_sides_are_taken_apart() {
+        let ask = |q: &str| super::halves(json!({ "query": q }).to_string().as_bytes());
+        let mix = ask(r#"fragment r on Repository{name} query N{viewer{login} a:repository(owner:"local.pc",name:"w"){...r} b: repository(owner:"o",name:"x"){...r}}"#).unwrap();
+        assert_eq!(mix.keys, ["viewer", "b"]);
+        assert!(!mix.github.contains("local.pc") && mix.github.contains("viewer") && !mix.here.contains("\\\"o\\\""), "{mix:?}");
+        assert!(super::parse(serde_json::from_str::<Value>(&mix.github).unwrap()["query"].as_str().unwrap()).is_ok());
+        for whole in [
+            r#"{repository(owner:"local.pc",name:"w"){name}}"#,
+            r#"{viewer{login} repository(owner:"local.pc",name:"w"){name}}"#,
+            r#"{repository(owner:"o",name:"w"){name description(x:"local.pc")}}"#,
+            r#"mutation{a(owner:"local.pc"){b}}"#,
+            r#"query($n:String!){a:repository(owner:"local.pc",name:$n){name} b:repository(owner:"o",name:$n){name}}"#,
+            r#"{repository(owner:"local.pc""#,
+        ] {
+            assert_eq!(ask(whole), None, "{whole}");
+        }
     }
 }

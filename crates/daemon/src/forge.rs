@@ -34,6 +34,8 @@ pub struct Repo {
     pub workflows: bool,
     /// Workflow files that `gh workflow disable` turned off.
     pub stopped: Vec<String>,
+    /// Workflow files whose gh may use the login of the person.
+    pub trusted: Vec<String>,
     /// `owner/name` on GitHub, once it was sent there.
     pub upstream: String,
     /// The owner that was asked for at creation: a login, or `id:` and an id.

@@ -76,6 +76,10 @@ The *Guides* tab has the steps for each setup, with your own addresses filled in
 
 ![Local repositories](screenshot-local-repositories.png)
 
+**Workflow runs:** jobs, steps and log, while they run on this PC.
+
+![Workflow run](screenshot-workflow-run.png)
+
 **Traffic:** each request, with its contents.
 
 ![Traffic](screenshot-traffic.png)
@@ -182,6 +186,9 @@ Off by default. Turn on **Run workflows** for a repository in the app, and its
 `gh workflow run`. `gh run list`, `view`, `watch`, `download`, `rerun`,
 `cancel` and `gh pr checks` show and steer them.
 
+Click a run in the app to see its jobs, steps and log while it goes on. Each
+workflow file has its own switch, the same one as `gh workflow disable`.
+
 There is no Docker and no sandbox: the commands run directly, with your user
 rights. Only turn it on for projects you trust. Workflows get a token that opens
 nothing on GitHub, and what they push starts no further workflows.
@@ -195,11 +202,37 @@ nothing on GitHub, and what they push starts no further workflows.
   installed and warn when the version differs. Cache actions do nothing.
 - Fails with a clear message: other actions, containers, reusable workflows.
 - Never starts: `schedule` and other events. Secrets and variables are empty.
+- To keep a job off GitHub's runners and run it only here, give it
+  `if: github.repository_owner == 'local.pc'`.
 - Two jobs run at a time, each in a fresh folder. The last 50 runs are kept.
 
 The repositories are normal bare repositories in `repos`. Until you push all of
 it, there is no other copy.
 Only git itself is needed, and only this computer can reach them.
+
+#### Publish from a local workflow
+
+A workflow's `gh` normally reaches only this computer. Turn on **May use my GitHub
+login** for one workflow, or run
+`glp repo workflows NAME on --file release.yml --login`, and it can do on GitHub
+whatever you can. That way a workflow here can build and publish a release:
+
+    - run: gh release create v1.0 dist/* --repo OWNER/NAME --target ${{ github.sha }}
+
+Name the repository with `--repo`, and push the commit to GitHub first. The
+workflow does not get to see your login: the daemon adds it, only while that run
+goes on. With *Approve changes first* on, each step of the release waits for your
+yes. This guards against mistakes. A workflow runs as you, so it could also find
+your login by itself; only run workflows you trust.
+
+### Projects with two remotes
+
+When a project has both a local and a GitHub remote, gh asks once which one it
+should use, or you tell it:
+
+    gh repo set-default local.pc/NAME
+
+For a single command, add `-R local.pc/NAME` or `-R OWNER/NAME`.
 
 ## Command line and Linux
 
@@ -214,6 +247,7 @@ Only git itself is needed, and only this computer can reach them.
 | `glp log -f` | Follow the requests |
 | `glp work-locally on` | `gh repo create` stays on this computer |
 | `glp repo list`, `new`, `add`, `show NAME` | Local repositories |
+| `glp repo workflows NAME on` | Run its workflows here, or one with `--file` |
 | `glp repo push-all NAME` | Play everything back to GitHub |
 | `glp settings` | Show or change settings |
 

@@ -4,7 +4,7 @@
 use eframe::egui;
 use glp_client::Client;
 pub use glp_client::Command;
-use glp_core::{Detail, Snapshot};
+use glp_core::{Detail, Look, RunDetail, Snapshot};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 pub enum Ask {
     Do(Command),
     Detail(u64),
+    /// Follow a workflow run, or stop following.
+    Look(Option<Look>),
     /// Stop the daemon, then the app.
     Quit,
 }
@@ -21,6 +23,7 @@ pub enum News {
     State(Box<Snapshot>),
     Offline,
     Detail(u64, Result<Box<Detail>, String>),
+    Run(Look, Result<Box<RunDetail>, String>),
     /// The socket gh is set to use.
     Route(Option<PathBuf>),
     /// The port git pushes are sent to.
@@ -37,7 +40,7 @@ impl Link {
     pub fn open(ctx: egui::Context) -> Self {
         let (asks, inbox) = channel();
         let (out, news) = channel();
-        std::thread::spawn(move || Worker { ctx, out, client: Client::default(), since: 0, started: 0.0, online: true }.run(inbox));
+        std::thread::spawn(move || Worker { ctx, out, client: Client::default(), since: 0, started: 0.0, online: true, look: None, seen: None }.run(inbox));
         Self { asks, news }
     }
 
@@ -58,6 +61,9 @@ struct Worker {
     since: u64,
     started: f64,
     online: bool,
+    look: Option<Look>,
+    /// The last answer, to tell only what is new.
+    seen: Option<RunDetail>,
 }
 
 impl Worker {
@@ -91,11 +97,28 @@ impl Worker {
             if self.poll().is_err() && std::mem::take(&mut self.online) {
                 self.tell(News::Offline);
             }
+            self.follow();
+        }
+    }
+
+    fn follow(&mut self) {
+        let Some(look) = self.look.filter(|_| self.online) else { return };
+        match self.client.look(look) {
+            Ok(r) if self.seen.as_ref() == Some(&r) => {}
+            Ok(r) => {
+                self.seen = Some(r.clone());
+                self.tell(News::Run(look, Ok(Box::new(r))));
+            }
+            Err(e) => {
+                self.look = None;
+                self.tell(News::Run(look, Err(e)));
+            }
         }
     }
 
     fn act(&mut self, ask: Ask) {
         match ask {
+            Ask::Look(look) => (self.look, self.seen) = (look, None),
             Ask::Do(command) => {
                 if let Err(e) = self.client.run(command) {
                     self.tell(News::Problem(e));
