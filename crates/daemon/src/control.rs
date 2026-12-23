@@ -140,6 +140,19 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Response<Body> {
             }
             Err(e) => reply(StatusCode::BAD_REQUEST, e),
         },
+        ("POST", ["local", name, "branch"]) => {
+            let Ok(body) = Limited::new(req.into_body(), 64 << 10).collect().await else {
+                return reply(StatusCode::BAD_REQUEST, "Unreadable".into());
+            };
+            let how = serde_json::from_slice(&body.to_bytes()).map_err(|e| e.to_string());
+            match how.and_then(|how| crate::local::choose(&state, name, &how)) {
+                Ok(()) => {
+                    crate::local::look(&state, name).await;
+                    ok()
+                }
+                Err(e) => reply(StatusCode::BAD_REQUEST, e),
+            }
+        }
         // What GitHub says about them comes later.
         ("POST", ["local", name, "workflows", "github"]) => match crate::there::ask(&state, name, None) {
             Ok(()) => {

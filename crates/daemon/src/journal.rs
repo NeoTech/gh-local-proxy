@@ -3,7 +3,7 @@
 //! what a change did, so it does not matter which command or program made it.
 
 use crate::forge::{Forge, Item, Res, git, sql};
-use glp_core::{PushChange, now};
+use glp_core::{OutBranch, PushChange, now};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -146,6 +146,8 @@ pub fn whole<T>(db: &Connection, work: impl FnOnce() -> Res<T>) -> Res<T> {
 pub struct Played {
     pub real: Option<u64>,
     pub skipped: bool,
+    /// Branches of it that stayed here. They are not done.
+    pub left: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +157,8 @@ pub struct Step {
     pub act: Act,
     /// It was begun before, and how far it got.
     pub begun: Option<Played>,
+    /// Branches that moved too, but stay here.
+    pub left: Vec<String>,
 }
 
 /// What GitHub calls the things that have other numbers here.
@@ -191,6 +195,45 @@ pub fn write(db: &Connection, repo: &str, acts: &[Act]) -> Res<()> {
         db.execute("INSERT INTO event(repo, at, json) VALUES(?1, ?2, ?3)", params![repo.to_ascii_lowercase(), now(), json]).map_err(sql)?;
     }
     Ok(())
+}
+
+fn steps_add(steps: &mut Vec<Step>, seq: i64, act: Act, begun: Option<Played>) {
+    // Only where the branches ended up matters, if nothing came between.
+    if let (Act::Refs { changes }, Some(Step { seqs, act: Act::Refs { changes: before }, .. })) = (&act, steps.last_mut()) {
+        seqs.push(seq);
+        for c in changes {
+            match before.iter_mut().find(|b| b.name == c.name) {
+                Some(b) => b.new = c.new.clone(),
+                None => before.push(c.clone()),
+            }
+        }
+        return;
+    }
+    steps.push(Step { seqs: vec![seq], act, begun, left: vec![] });
+}
+
+/// A pull request needs its branches there, so those go in any case.
+fn branches(steps: &[Step], stays: &[String]) -> Vec<OutBranch> {
+    let mut needed = HashMap::new();
+    for s in steps {
+        match &s.act {
+            Act::Create { number, pull: Some(p), .. } => needed.extend([(p.base.clone(), *number), (p.head.clone(), *number)]),
+            Act::Edit { number, base: Some(b), .. } => drop(needed.insert(b.clone(), *number)),
+            Act::Merged { number, .. } => {
+                // The merge arrives as a move of the base branch.
+                let base = steps.iter().find_map(|s| match &s.act {
+                    Act::Create { number: n, pull: Some(p), .. } if n == number => Some(p.base.clone()),
+                    _ => None,
+                });
+                needed.extend(base.map(|b| (b, *number)));
+            }
+            _ => {}
+        }
+    }
+    let moved = steps.iter().flat_map(|s| if let Act::Refs { changes } = &s.act { &changes[..] } else { &[] });
+    let names: BTreeSet<&str> = moved.filter_map(|c| c.name.strip_prefix("refs/heads/")).collect();
+    let one = |n: &str| OutBranch { name: n.into(), needed: needed.get(n).copied(), goes: needed.contains_key(n) || !stays.iter().any(|s| s == n) };
+    names.into_iter().map(one).collect()
 }
 
 impl Forge {
@@ -256,8 +299,30 @@ impl Forge {
         })
     }
 
-    /// What is not on GitHub yet, in order.
+    /// What is not on GitHub yet and may go there, in order.
     pub fn steps(&self, repo: &str) -> Res<(Vec<Step>, Names)> {
+        let (mut steps, names) = self.all_steps(repo)?;
+        let stays: Vec<String> = branches(&steps, &self.stays(repo)).into_iter().filter(|b| !b.goes).map(|b| format!("refs/heads/{}", b.name)).collect();
+        for s in &mut steps {
+            if let Act::Refs { changes } = &mut s.act {
+                s.left = changes.iter().filter(|c| stays.contains(&c.name)).map(|c| c.name.clone()).collect();
+                changes.retain(|c| !stays.contains(&c.name));
+            }
+        }
+        steps.retain(|s| !matches!(&s.act, Act::Refs { changes } if changes.is_empty()));
+        Ok((steps, names))
+    }
+
+    fn stays(&self, repo: &str) -> Vec<String> {
+        self.repo(repo).map(|r| r.stays).unwrap_or_default()
+    }
+
+    /// The branches that moved, and whether they go along.
+    pub fn moved(&self, repo: &str) -> Vec<OutBranch> {
+        self.all_steps(repo).map(|(steps, _)| branches(&steps, &self.stays(repo))).unwrap_or_default()
+    }
+
+    fn all_steps(&self, repo: &str) -> Res<(Vec<Step>, Names)> {
         let mut q = self
             .db
             .prepare_cached("SELECT e.seq, e.json, p.done, p.json FROM event e LEFT JOIN played p ON p.seq = e.seq WHERE e.repo = ?1 ORDER BY e.seq")
@@ -268,7 +333,7 @@ impl Forge {
         for row in rows {
             let (seq, json, done, how) = row.map_err(sql)?;
             let odd = |e: serde_json::Error| crate::forge::fail("INTERNAL", format!("Event {seq} cannot be read: {e}"));
-            let act: Act = serde_json::from_str(&json).map_err(odd)?;
+            let mut act: Act = serde_json::from_str(&json).map_err(odd)?;
             let how: Option<Played> = how.and_then(|h| serde_json::from_str(&h).ok());
             if let Some(real) = how.as_ref().and_then(|h| h.real) {
                 match &act {
@@ -278,20 +343,15 @@ impl Forge {
                 }
             }
             if done == Some(true) {
-                continue;
-            }
-            // Only where the branches ended up matters, if nothing came between.
-            if let (Act::Refs { changes }, Some(Step { seqs, act: Act::Refs { changes: before }, .. })) = (&act, steps.last_mut()) {
-                seqs.push(seq);
-                for c in changes {
-                    match before.iter_mut().find(|b| b.name == c.name) {
-                        Some(b) => b.new = c.new.clone(),
-                        None => before.push(c.clone()),
-                    }
+                let left = how.map(|h| h.left).unwrap_or_default();
+                match &mut act {
+                    Act::Refs { changes } if !left.is_empty() => changes.retain(|c| left.contains(&c.name)),
+                    _ => continue,
                 }
+                steps_add(&mut steps, seq, act, None);
                 continue;
             }
-            steps.push(Step { seqs: vec![seq], act, begun: how });
+            steps_add(&mut steps, seq, act, how);
         }
         // What came and went before GitHub saw it never has to go there.
         let gone: BTreeSet<u64> = steps.iter().filter_map(|s| if let Act::Delete { number } = s.act { Some(number) } else { None }).collect();
@@ -308,15 +368,16 @@ impl Forge {
 
     /// Written before and after each step, so that none is done twice.
     pub fn played(&self, repo: &str, step: &Step, done: bool, how: &Played) -> Res<()> {
+        let how = Played { left: step.left.clone(), ..how.clone() };
         whole(&self.db, || {
             for seq in &step.seqs {
-                let row = params![seq, repo.to_ascii_lowercase(), done, serde_json::to_string(how).unwrap()];
+                let row = params![seq, repo.to_ascii_lowercase(), done, serde_json::to_string(&how).unwrap()];
                 self.db.execute("INSERT OR REPLACE INTO played(seq, repo, done, json) VALUES(?1, ?2, ?3, ?4)", row).map_err(sql)?;
             }
             Ok(())
         })?;
         if done && let Act::Refs { changes } = &step.act {
-            let keep: BTreeSet<String> = self.steps(repo)?.0.iter().flat_map(|s| if let Act::Refs { changes } = &s.act { changes.clone() } else { vec![] }).map(|c| c.new).collect();
+            let keep: BTreeSet<String> = self.all_steps(repo)?.0.iter().flat_map(|s| if let Act::Refs { changes } = &s.act { changes.clone() } else { vec![] }).map(|c| c.new).collect();
             for c in changes.iter().filter(|c| !none(&c.new) && !keep.contains(&c.new)) {
                 let _ = git(&self.dir(repo), &["update-ref", "-d", &format!("refs/glp/at/{}", c.new)]);
             }

@@ -66,7 +66,9 @@ impl Drop for Pc {
 fn a_computer_without_a_desktop() {
     let home = std::env::temp_dir().join(format!("glp-{}-cli", std::process::id()));
     std::fs::create_dir_all(home.join("glp")).unwrap();
-    let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Below the ports that the system hands out by itself.
+    let mut ports = (29000 + std::process::id() as u16 % 1000..).filter(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok());
+    let mut free = || ports.next().unwrap();
     let glp = std::env::var_os("GLP_TEST_GLP").map_or(env!("CARGO_BIN_EXE_glp").into(), PathBuf::from);
     assert!(glp.with_file_name(format!("gh-proxyd{}", std::env::consts::EXE_SUFFIX)).exists(), "build gh-proxyd first");
     let settings = glp_core::Settings { port: free(), ..Default::default() };
@@ -121,7 +123,27 @@ fn a_computer_without_a_desktop() {
     assert!(pc.fails(&["repo", "forget", "nope"]).contains("no local repository"));
     assert_eq!(pc.glp(&["log", "-n", "2"]).lines().count(), 2);
 
+    // It comes back by itself when something ends it.
+    let pid = || {
+        let raw = std::fs::read(pc.home.join("glp/control.json")).unwrap_or_default();
+        serde_json::from_slice::<Value>(&raw).map_or(0, |c| c["pid"].as_u64().unwrap())
+    };
+    for _ in 0..2 {
+        let old = pid();
+        let (program, args) = if cfg!(windows) { ("taskkill", ["/F", "/PID"]) } else { ("kill", ["-s", "KILL"]) };
+        assert!(Command::new(program).args(args).arg(old.to_string()).output().unwrap().status.success());
+        let begun = std::time::Instant::now();
+        while pid() == old || pid() == 0 || !pc.command(pc.glp.as_os_str(), "", &["status"]).0 {
+            assert!(begun.elapsed().as_secs() < 20, "the daemon did not come back");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    assert_eq!(pc.json(&["repo", "list"]).as_array().unwrap().len(), 2);
+
     pc.glp(&["stop"]);
+    // And not when it was told to stop.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(pid() == 0 && pc.fails(&["status"]).contains("not running"));
     // Only the addresses of local repositories stay.
     assert!(!std::fs::read_to_string(pc.home.join("gitconfig")).unwrap().contains("/git/ssh/.push"));
     assert_eq!(pc.git("project", &["remote", "get-url", "--push", "origin"]), "git@github.com:o/r.git");

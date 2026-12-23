@@ -31,6 +31,8 @@ pub struct Settings {
     pub repo_folder: String,
     /// `gh repo create` makes the repository on this computer.
     pub work_locally: bool,
+    /// The app asks GitHub once a day whether there is a new version.
+    pub look_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +52,7 @@ impl Default for Settings {
             git_key: String::new(),
             repo_folder: String::new(),
             work_locally: false,
+            look_for_updates: true,
         }
     }
 }
@@ -342,6 +345,25 @@ pub struct Outbox {
     /// Steps that this or the last playback did.
     pub done: usize,
     pub error: Option<String>,
+    /// The branches with something new for GitHub.
+    #[serde(default)]
+    pub branches: Vec<OutBranch>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OutBranch {
+    pub name: String,
+    /// Goes along. Otherwise it stays here until someone says so.
+    pub goes: bool,
+    /// The pull request on its way that cannot do without it.
+    pub needed: Option<u64>,
+}
+
+/// Whether a branch goes to GitHub with the rest.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BranchChoice {
+    pub name: String,
+    pub goes: bool,
 }
 
 /// How to send it.

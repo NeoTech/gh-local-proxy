@@ -62,6 +62,8 @@ enum What {
     },
     /// Let `gh repo create` make repositories on this computer, or on GitHub again
     WorkLocally { switch: Switch },
+    /// See whether there is a new version
+    Update,
     /// Local repositories
     #[command(subcommand)]
     Repo(Repo),
@@ -108,6 +110,8 @@ enum Repo {
         #[arg(long)]
         skip: bool,
     },
+    /// Let push-all send a branch, or keep it on this computer
+    Branch { name: String, branch: String, switch: Switch },
     /// Take one off the list. Nothing is deleted, and adding it again brings it back
     Forget { name: String },
     /// Let its workflows run on this computer, or stop that
@@ -181,6 +185,14 @@ fn run(cli: Cli) -> Result<(), String> {
             })?;
             let name = if matches!(what, Way::Gh) { "gh goes" } else { "git pushes go" };
             done(&format!("{name} {}.", if on { "through the proxy" } else { "straight to GitHub" }));
+        }
+        What::Update => {
+            let new = glp_client::update::look()?;
+            match (&new, json) {
+                (_, true) => say!("{}", pretty(&serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "newer": new }))),
+                (Some(v), _) => say!("{v} is out. Get it here: {}", glp_client::update::page(v)),
+                (None, _) => say!("{} is the newest.", env!("CARGO_PKG_VERSION")),
+            }
         }
         What::Status => status(&c.state(0)?, json),
         What::Waiting => {
@@ -349,6 +361,9 @@ fn repos(c: &mut Client, repo: Repo, json: bool, done: impl Fn(&str)) -> Result<
             if o.count > o.steps.len() {
                 say!("  and {} more", o.count - o.steps.len());
             }
+            for b in o.branches.iter().filter(|b| !b.goes) {
+                say!("Stays here  {}", clean(&b.name));
+            }
             if let Some(e) = &o.error {
                 say!("Stopped at  {}", clean(e));
             }
@@ -398,6 +413,11 @@ fn repos(c: &mut Client, repo: Repo, json: bool, done: impl Fn(&str)) -> Result<
             let path = std::path::absolute(&folder).map_err(|e| e.to_string())?;
             c.run(Command::Adopt { path, name: name.unwrap_or_default() })?;
             done("Added. See: glp repo list");
+        }
+        Repo::Branch { name, branch, switch } => {
+            let goes = switch == Switch::On;
+            c.run(Command::Branch { repo: name, how: glp_core::BranchChoice { name: branch, goes } })?;
+            done(if goes { "This branch goes to GitHub with push-all." } else { "This branch stays here until you turn it on again." });
         }
         Repo::Forget { name } => {
             c.run(Command::Forget(name))?;

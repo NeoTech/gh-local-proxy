@@ -1,5 +1,21 @@
 # Changes
 
+## 0.5.0
+
+- **Update from inside the app.** It asks GitHub once a day whether there is a new
+  version. *Update* downloads it, compares it with the checksum in the release,
+  installs it and starts the app again. You can turn the question off under *Proxy
+  and setup*. This works from this version on, for copies from the installer.
+- **Choose which branches *Push all* sends.** Untick a branch and it stays on this
+  PC until you tick it again, or use `glp repo branch NAME BRANCH off`.
+- **The daemon keeps running** when the terminal or program that started it closes,
+  and comes back by itself after a crash.
+- **Other machines:** *Proxy and setup* shows the steps to turn it on and off on
+  another machine, ready to copy.
+- `glp update` tells whether there is a new version.
+
+Needs `git` and `gh`, and 64-bit Windows or 64-bit Linux with glibc 2.35 or newer.
+
 ## 0.4.0
 
 - **Choose where each workflow runs**: on this PC, on GitHub, on both or on

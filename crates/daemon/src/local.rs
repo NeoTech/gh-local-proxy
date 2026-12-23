@@ -245,6 +245,29 @@ pub async fn adopt(state: &Arc<State>, path: &str, name: &str) -> Result<String,
     Ok(name)
 }
 
+/// Sends a branch with the rest from now on, or keeps it here.
+pub fn choose(state: &State, name: &str, how: &glp_core::BranchChoice) -> Result<(), String> {
+    let forge = state.forge();
+    let mut repo = forge.repo(name).map_err(|e| e.text)?;
+    let known = forge.moved(name).into_iter().find(|b| b.name == how.name);
+    if let Some(n) = known.as_ref().and_then(|b| b.needed).filter(|_| !how.goes) {
+        return Err(format!("{} has to go along: pull request #{n} needs it.", how.name));
+    }
+    let there = || git_has(&forge.dir(name), &how.name);
+    if known.is_none() && !how.goes && !there() {
+        return Err(format!("There is no branch {}.", how.name));
+    }
+    repo.stays.retain(|b| *b != how.name);
+    if !how.goes {
+        repo.stays.push(how.name.clone());
+    }
+    forge.save_repo(&repo).map_err(|e| e.text)
+}
+
+fn git_has(dir: &Path, branch: &str) -> bool {
+    crate::forge::git(dir, &["show-ref", "--verify", "-q", &format!("refs/heads/{branch}")]).is_ok()
+}
+
 /// Puts a repository on the list again, with the issues it had.
 async fn back(state: &Arc<State>, p: Place) -> Result<String, String> {
     let name = p.name.clone();
@@ -355,7 +378,7 @@ pub async fn look(state: &State, name: &str) {
         outbox: {
             let (upstream, public) = forge.repo(&folder).map(|r| (r.upstream, r.visibility == "PUBLIC")).unwrap_or_default();
             let steps = forge.steps(&folder).map(|s| s.0).unwrap_or_default();
-            crate::play::outbox(state, &folder, upstream, public, &steps)
+            crate::play::outbox(state, &folder, upstream, public, &steps, forge.moved(&folder))
         },
         run_workflows: forge.repo(&folder).is_ok_and(|r| r.workflows),
         workflows: flows.len(),

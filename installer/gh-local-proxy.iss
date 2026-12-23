@@ -40,6 +40,8 @@ Name: "{autodesktop}\GH Local Proxy"; Filename: "{app}\gh-local-proxy.exe"; Icon
 
 [Run]
 Filename: "{app}\gh-local-proxy.exe"; Description: "{cm:LaunchProgram,GH Local Proxy}"; Flags: nowait postinstall skipifsilent
+; The app started this to update itself.
+Filename: "{app}\gh-local-proxy.exe"; Flags: nowait; Check: Relaunch
 
 ; Settings and local repositories stay in the user's folder: they are the only copy.
 [UninstallRun]
@@ -47,6 +49,11 @@ Filename: "{app}\gh-local-proxy.exe"; Parameters: "--quit"; RunOnceId: "Quit"
 Filename: "{app}\gh-proxyd.exe"; Parameters: "unroute"; Flags: runhidden; RunOnceId: "Unroute"
 
 [Code]
+function Relaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   App: String;

@@ -296,13 +296,21 @@ impl State {
     }
 }
 
+/// The one that this computer uses itself comes first. The others are often of
+/// virtual machines.
 fn lan_addresses() -> Vec<String> {
     let all = if_addrs::get_if_addrs().unwrap_or_default();
-    all.iter()
+    // This sends nothing. It only asks which way it would go.
+    let way = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").and_then(|()| s.local_addr()));
+    let main = way.map(|a| a.ip().to_string()).unwrap_or_default();
+    let mut found: Vec<String> = all
+        .iter()
         .filter(|i| !i.is_loopback() && !i.is_link_local())
         .filter(|i| i.ip().is_ipv4())
         .map(|i| i.ip().to_string())
-        .collect()
+        .collect();
+    found.sort_by_key(|ip| *ip != main);
+    found
 }
 
 impl Log {

@@ -147,13 +147,15 @@ impl App {
     /// What GitHub has not got yet, and the button that sends it.
     fn outbox(&mut self, ui: &mut Ui, r: &LocalRepo) {
         let o = &r.outbox;
-        if o.count == 0 && o.target.is_empty() {
+        if o.count == 0 && o.target.is_empty() && o.branches.is_empty() {
             return;
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let left = match (o.count, o.target.as_str()) {
-                (0, to) => format!("Everything is on GitHub, in {to}"),
+                (0, "") => "Nothing to send".into(),
+                (0, to) if o.branches.is_empty() => format!("Everything is on GitHub, in {to}"),
+                (0, to) => format!("The rest is on GitHub, in {to}"),
                 (n, "") => format!("{} not on GitHub", plural(n as u64, "step", "steps")),
                 (n, to) => format!("{} not in {to} yet", plural(n as u64, "step", "steps")),
             };
@@ -178,6 +180,24 @@ impl App {
                 }
             });
         });
+        if !o.running && (o.branches.len() > 1 || o.branches.iter().any(|b| !b.goes)) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(dim("Branches to send"));
+                for b in &o.branches {
+                    let mut goes = b.goes;
+                    let about = match b.needed {
+                        Some(n) => format!("Pull request #{n} needs this branch on GitHub."),
+                        None if b.goes => "Click to keep this branch on this PC only, until you tick it again.".into(),
+                        None => "Stays on this PC. Tick it to send it with the rest.".into(),
+                    };
+                    let can = b.needed.is_none() && !self.model.offline;
+                    if ui.add_enabled(can, egui::Checkbox::new(&mut goes, &b.name)).on_hover_text(&about).on_disabled_hover_text(&about).changed() {
+                        let how = glp_core::BranchChoice { name: b.name.clone(), goes };
+                        self.asks.push(Ask::Do(Command::Branch { repo: r.name.clone(), how }));
+                    }
+                }
+            });
+        }
         if let Some(e) = &o.error {
             ui.label(egui::RichText::new(e).color(RED));
         }

@@ -73,6 +73,9 @@ pub struct Model {
     pub route: Option<PathBuf>,
     pub git_port: Option<u16>,
     pub problem: Option<String>,
+    /// A newer version, once GitHub was asked. The time that was.
+    pub newer: Option<(Option<String>, f64)>,
+    pub updating: Option<&'static str>,
     /// The daemon has stopped and the app can go.
     bye: bool,
 }
@@ -86,6 +89,27 @@ impl Model {
     pub fn routed(&self) -> bool {
         let ours = self.state.as_ref().map(|s| PathBuf::from(&s.socket));
         ours.is_some() && self.route == ours
+    }
+
+    /// The newer version that can be had, if there is one.
+    pub fn next(&self) -> Option<&str> {
+        self.newer.as_ref()?.0.as_deref()
+    }
+
+    /// Why this is no time to stop the daemon.
+    pub fn busy(&self) -> Option<&'static str> {
+        let local = || self.state.iter().flat_map(|s| &s.local);
+        if self.held().any(|e| e.method != "PUSH") {
+            Some("A command waits for your approval under Held changes.")
+        } else if self.items.values().any(|e| matches!(e.phase, Phase::Sent | Phase::Throttled)) {
+            Some("Requests are on their way to GitHub.")
+        } else if local().any(|r| r.outbox.running) {
+            Some("A repository is being sent to GitHub.")
+        } else if local().flat_map(|r| &r.runs).any(|r| r.status != "completed") {
+            Some("A workflow is running.")
+        } else {
+            None
+        }
     }
 
     fn take(&mut self, news: News) {
@@ -116,6 +140,8 @@ impl Model {
             News::Run(at, r) => self.run = Some((at, r)),
             News::Route(r) => self.route = r,
             News::RouteGit(p) => self.git_port = p,
+            News::Newer(v) => self.newer = Some((v, glp_core::now())),
+            News::Updating(how) => self.updating = how,
             News::Problem(p) => self.problem = Some(p),
             News::Bye => self.bye = true,
         }
@@ -320,6 +346,34 @@ impl App {
     }
 }
 
+/// Offers a newer version.
+pub fn update(ui: &mut Ui, model: &Model, asks: &mut Vec<Ask>) {
+    let Some(version) = model.next() else { return };
+    ui.horizontal(|ui| {
+        if let Some(how) = model.updating {
+            ui.spinner();
+            ui.label(format!("{how} v{version}"));
+            return;
+        }
+        ui.label(format!("v{version} is out"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let page = glp_client::update::page(version);
+            if !glp_client::update::installed() {
+                if primary(ui, "Get it").on_hover_text(&page).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(&page));
+                }
+                return;
+            }
+            let about = "Downloads it, checks it, and starts the app again. gh and git go straight to GitHub for that moment.";
+            let busy = model.busy();
+            let button = ui.add_enabled_ui(busy.is_none() && !model.offline, |ui| primary(ui, "Update")).inner;
+            if button.on_hover_text(about).on_disabled_hover_text(busy.unwrap_or("The daemon is stopped.")).clicked() {
+                asks.push(Ask::Update(version.to_owned()));
+            }
+        });
+    });
+}
+
 pub fn quota_name(resource: &str) -> &str {
     match resource {
         "core" => "REST",
@@ -381,7 +435,10 @@ impl eframe::App for App {
         }
         egui::Panel::left("side").exact_size(236.0).resizable(false).frame(frame(PANEL, 16, 14)).show(ui, |ui| {
             if let Some(s) = self.model.state.as_ref().filter(|_| !self.model.offline) {
+                let model = &self.model;
+                let asks = &mut self.asks;
                 let line = |ui: &mut Ui| {
+                    update(ui, model, asks);
                     let mine = glp_core::Build::this();
                     ui.horizontal(|ui| {
                         ui.label(mono(format!("v{}", s.version)).color(GREEN));

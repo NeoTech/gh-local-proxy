@@ -1,6 +1,8 @@
 //! Everything a person can have the daemon do, as commands. The desktop app and
 //! the command line tool are two ways to give the same ones.
 
+pub mod update;
+
 use glp_core::{Control, Detail, FlowChange, Look, PushAll, RunDetail, Settings, Snapshot, route};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -27,6 +29,8 @@ pub enum Command {
     Workflow { repo: String, how: FlowChange },
     /// Find out which workflows GitHub runs.
     AskGithub(String),
+    /// Whether playing back sends a branch, or it stays here.
+    Branch { repo: String, how: glp_core::BranchChoice },
     StopRun(u64),
     /// Play everything that happened in a local repository back to GitHub.
     PushAll { repo: String, how: PushAll },
@@ -62,6 +66,7 @@ impl Client {
             Command::Workflows { repo, on } => self.post(&format!("/local/{}/workflows/{}", plain(&repo)?, if on { "on" } else { "off" }), None),
             Command::Workflow { repo, how } => self.post(&format!("/local/{}/workflow", plain(&repo)?), serde_json::to_string(&how).ok()),
             Command::AskGithub(repo) => self.post(&format!("/local/{}/workflows/github", plain(&repo)?), None),
+            Command::Branch { repo, how } => self.post(&format!("/local/{}/branch", plain(&repo)?), serde_json::to_string(&how).ok()),
             Command::StopRun(id) => self.post(&format!("/run/{id}/cancel"), None),
             Command::PushAll { repo, how } => self.post(&format!("/local/{}/push-all", plain(&repo)?), serde_json::to_string(&how).ok()),
             Command::RouteGh(on) => {
@@ -122,28 +127,24 @@ impl Client {
         }
         let exe = std::env::current_exe().unwrap_or_default().with_file_name(format!("gh-proxyd{}", std::env::consts::EXE_SUFFIX));
         let mut cmd = std::process::Command::new(&exe);
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.arg("start").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // no console window
             keep_own_output();
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0); // Ctrl+C in this terminal is not for the daemon
+        // It ends as soon as the daemon runs by itself.
+        let status = cmd.status().map_err(|e| format!("Could not start {}: {e}", exe.display()))?;
+        if !status.success() {
+            return Err("The daemon stopped at once. Run gh-proxyd in a terminal to see why.".into());
         }
-        let mut child = cmd.spawn().map_err(|e| format!("Could not start {}: {e}", exe.display()))?;
         let begun = Instant::now();
         while begun.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(80));
             if self.state(u64::MAX).is_ok() {
                 return Ok(());
             }
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("The daemon stopped at once ({status}). Run gh-proxyd in a terminal to see why."));
-            }
+            std::thread::sleep(Duration::from_millis(80));
         }
         Err("The daemon does not answer.".into())
     }

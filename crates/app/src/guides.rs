@@ -191,7 +191,7 @@ impl App {
             let new = "gh repo create NAME --private --source . --push";
             copy_line(ui, new, new);
             step(ui, 3, "Work as usual with git and gh: commits, issues, pull requests, comments and merges. No internet is needed.");
-            step(ui, 4, "Press Push all under Local repositories. If the repository is not on GitHub, it is made. The next time, only what is new is sent.");
+            step(ui, 4, "Press Push all under Local repositories. If the repository is not on GitHub, it is made. The next time, only what is new is sent. Untick a branch there to keep it on this PC.");
             if ui.button("Open Local repositories").clicked() {
                 self.tab = Tab::Local;
             }
@@ -220,41 +220,77 @@ impl App {
                 ui.label(dim("The next steps appear when it is on."));
                 return;
             }
-            step(ui, 2, "Copy this certificate to the machine. It is valid for api.github.com and uploads.github.com only. Never copy ca-key.pem.");
-            copy_line(ui, &s.ca_path, &s.ca_path);
-            step(ui, 3, "Trust it there.");
-            let trust = [
-                ("Windows", "certutil -user -addstore Root ca.pem"),
-                ("macOS", "security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db ca.pem"),
-                ("Debian, Ubuntu", "sudo cp ca.pem /usr/local/share/ca-certificates/gh-local-proxy.crt && sudo update-ca-certificates"),
-            ];
-            for (name, line) in trust {
-                ui.label(dim(name).small());
-                copy_line(ui, line, line);
-            }
-            step(ui, 4, "Start gh there with the proxy. The name before the key is what you see here, so give each machine its own.");
-            let hidden = if self.show_key { set.access_key.as_str() } else { "••••••••" };
-            for ip in &s.lan_addresses {
-                let address = |key: &str| format!("http://laptop:{key}@{ip}:{}", set.port);
-                ui.label(dim("macOS, Linux").small());
-                let line = |key: &str| format!("alias gh='HTTPS_PROXY={} gh'", address(key));
-                copy_line(ui, &line(hidden), &line(&set.access_key));
-                ui.label(dim("Windows PowerShell, for this window").small());
-                let line = |key: &str| format!("$env:HTTPS_PROXY = '{}'", address(key));
-                copy_line(ui, &line(hidden), &line(&set.access_key));
-            }
-            if s.lan_addresses.len() > 1 {
-                ui.label(dim("This PC has several addresses. Use the one on the same network as the machine.").small());
-            }
-            let seen = self.model.items.values().rev().find(|e| e.client.contains('(') && e.phase == Phase::Done);
-            ui.label(dim(match seen {
-                Some(e) => format!("It works. Last seen: {}, {}.", e.client, ago(e.started)),
-                None => "No other machine seen yet.".into(),
-            }));
+            self.machine_on(ui, s, set, 2);
+            ui.add_space(4.0);
+            ui.label("To undo it on that machine");
+            machine_off(ui);
         });
+    }
+
+    /// The steps on the other machine, counted from `n`.
+    pub fn machine_on(&self, ui: &mut Ui, s: &Snapshot, set: &Settings, n: u8) {
+        step(ui, n, "Copy this certificate to the machine. It is valid for api.github.com and uploads.github.com only. Never copy ca-key.pem.");
+        copy_line(ui, &s.ca_path, &s.ca_path);
+        step(ui, n + 1, "Trust it there.");
+        let trust = [
+            ("Windows", "certutil -user -addstore Root ca.pem"),
+            ("macOS", "security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db ca.pem"),
+            ("Debian, Ubuntu", "sudo cp ca.pem /usr/local/share/ca-certificates/gh-local-proxy.crt && sudo update-ca-certificates"),
+        ];
+        for (name, line) in trust {
+            ui.label(dim(name).small());
+            copy_line(ui, line, line);
+        }
+        step(ui, n + 2, "Start gh there with the proxy. The name before the key is what you see here, so give each machine its own.");
+        let hidden = if self.show_key { set.access_key.as_str() } else { "••••••••" };
+        let lines = |ui: &mut Ui, ip: &str| {
+            let address = |key: &str| format!("http://laptop:{key}@{ip}:{}", set.port);
+            ui.label(dim("macOS, Linux").small());
+            let line = |key: &str| format!("alias gh='HTTPS_PROXY={} gh'", address(key));
+            copy_line(ui, &line(hidden), &line(&set.access_key));
+            ui.label(dim("Windows PowerShell, for this window").small());
+            let line = |key: &str| format!("$env:HTTPS_PROXY = '{}'", address(key));
+            copy_line(ui, &line(hidden), &line(&set.access_key));
+        };
+        // The first is the one this PC uses itself.
+        if let Some((first, others)) = s.lan_addresses.split_first() {
+            lines(ui, first);
+            if !others.is_empty() {
+                egui::CollapsingHeader::new("If the machine cannot reach that address").show(ui, |ui| {
+                    ui.label(dim("This PC has more. Use the one on the same network as the machine."));
+                    others.iter().for_each(|ip| lines(ui, ip));
+                });
+            }
+        }
+        let seen = self.model.items.values().rev().find(|e| e.client.contains('(') && e.phase == Phase::Done);
+        ui.label(dim(match seen {
+            Some(e) => format!("It works. Last seen: {}, {}.", e.client, ago(e.started)),
+            None => "No other machine seen yet.".into(),
+        }));
     }
 
     pub fn route_git(&mut self, on: bool) {
         self.asks.push(Ask::Do(Command::RoutePushes(on)));
     }
+}
+
+/// Undoes `machine_on` on the other machine.
+pub fn machine_off(ui: &mut Ui) {
+    step(ui, 1, "Let gh go straight to GitHub again. If you put the line in a file that starts with the terminal, such as .bashrc or your PowerShell profile, remove it there.");
+    ui.label(dim("macOS, Linux").small());
+    copy_line(ui, "unalias gh", "unalias gh");
+    ui.label(dim("Windows PowerShell").small());
+    let line = "Remove-Item Env:HTTPS_PROXY";
+    copy_line(ui, line, line);
+    step(ui, 2, "Stop trusting the certificate.");
+    let trust = [
+        ("Windows", "certutil -user -delstore Root \"GH Local Proxy (this computer only)\""),
+        ("macOS", "security delete-certificate -t -c \"GH Local Proxy (this computer only)\" ~/Library/Keychains/login.keychain-db"),
+        ("Debian, Ubuntu", "sudo rm /usr/local/share/ca-certificates/gh-local-proxy.crt && sudo update-ca-certificates --fresh"),
+    ];
+    for (name, line) in trust {
+        ui.label(dim(name).small());
+        copy_line(ui, line, line);
+    }
+    ui.label(dim("git on that machine was never changed. To lock a machine out from here, make a new access key: that locks out all of them until they get the new one."));
 }

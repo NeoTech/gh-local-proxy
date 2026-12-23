@@ -17,11 +17,13 @@ impl App {
             ui.add_enabled_ui(!self.model.offline, |ui| {
                 self.this_pc(ui, &settings);
                 ui.add_space(6.0);
-                self.network(ui, &mut settings);
+                self.network(ui, &s, &mut settings);
                 ui.add_space(6.0);
                 limits(ui, &mut settings);
                 ui.add_space(6.0);
                 answers(ui, &mut settings);
+                ui.add_space(6.0);
+                self.updates(ui, &s, &mut settings);
             });
         });
         if settings != s.settings {
@@ -77,7 +79,26 @@ impl App {
         });
     }
 
-    fn network(&mut self, ui: &mut Ui, set: &mut Settings) {
+    fn updates(&mut self, ui: &mut Ui, s: &Snapshot, set: &mut Settings) {
+        card(ui, |ui| {
+            ui.label(title("Updates"));
+            ui.add_space(4.0);
+            setting(ui, "Look for new versions", "Asks GitHub once a day, through gh. Nothing is installed until you click.", |ui| {
+                switch(ui, &mut set.look_for_updates, "Look for new versions");
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Check now").clicked() {
+                    self.asks.push(Ask::Newer);
+                }
+                if let Some((None, at)) = &self.model.newer {
+                    ui.label(dim(format!("v{} is the newest. Checked {}.", s.version, ago(*at))));
+                }
+            });
+            crate::app::update(ui, &self.model, &mut self.asks);
+        });
+    }
+
+    fn network(&mut self, ui: &mut Ui, s: &Snapshot, set: &mut Settings) {
         card(ui, |ui| {
             ui.label(title("Other machines"));
             ui.add_space(4.0);
@@ -88,6 +109,8 @@ impl App {
                 ui.add(DragValue::new(&mut set.port).range(1024..=65535).speed(1));
             });
             if !set.lan {
+                ui.label(dim("Turn this on to see what to do on the other machine."));
+                egui::CollapsingHeader::new("Undo it on another machine").show(ui, crate::guides::machine_off);
                 return;
             }
             setting(ui, "Access key", "Every machine needs it. A new key locks out the old one.", |ui| {
@@ -105,10 +128,11 @@ impl App {
             if self.show_key {
                 ui.label(mono(&set.access_key));
             }
-            if ui.button("Show the steps for each machine").clicked() {
-                self.open_network = true;
-                self.tab = crate::app::Tab::Guides;
-            }
+            egui::CollapsingHeader::new("Set up another machine").default_open(true).show(ui, |ui| {
+                ui.label(dim("Then its gh shares this quota and log. Its git pushes are not shown or held."));
+                self.machine_on(ui, s, set, 1);
+            });
+            egui::CollapsingHeader::new("Undo it on another machine").show(ui, crate::guides::machine_off);
         });
     }
 }

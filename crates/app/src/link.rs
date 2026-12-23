@@ -14,6 +14,10 @@ pub enum Ask {
     Detail(u64),
     /// Follow a workflow run, or stop following.
     Look(Option<Look>),
+    /// Find out whether there is a new version.
+    Newer,
+    /// Download and install this version.
+    Update(String),
     /// Stop the daemon, then the app.
     Quit,
 }
@@ -28,6 +32,10 @@ pub enum News {
     Route(Option<PathBuf>),
     /// The port git pushes are sent to.
     RouteGit(Option<u16>),
+    /// A newer version, or None. The time it was asked.
+    Newer(Option<String>),
+    /// How far an update is, or None when it did not work out.
+    Updating(Option<&'static str>),
     Problem(String),
 }
 
@@ -40,7 +48,7 @@ impl Link {
     pub fn open(ctx: egui::Context) -> Self {
         let (asks, inbox) = channel();
         let (out, news) = channel();
-        std::thread::spawn(move || Worker { ctx, out, client: Client::default(), since: 0, started: 0.0, online: true, look: None, seen: None }.run(inbox));
+        std::thread::spawn(move || Worker { ctx, out, client: Client::default(), since: 0, started: 0.0, online: true, look: None, seen: None, auto: false }.run(inbox));
         Self { asks, news }
     }
 
@@ -52,6 +60,13 @@ impl Link {
 /// Stops a daemon that is running, and waits until it is gone.
 pub fn stop_daemon() {
     let _ = Client::default().run(Command::Stop);
+    // Windows does not replace a program that is still on its way out.
+    let begun = Instant::now();
+    let Ok(exe) = std::env::current_exe() else { return };
+    let daemon = exe.with_file_name(format!("gh-proxyd{}", std::env::consts::EXE_SUFFIX));
+    while daemon.exists() && std::fs::OpenOptions::new().append(true).open(&daemon).is_err() && begun.elapsed() < Duration::from_secs(8) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 struct Worker {
@@ -64,6 +79,33 @@ struct Worker {
     look: Option<Look>,
     /// The last answer, to tell only what is new.
     seen: Option<RunDetail>,
+    /// The settings say to look for new versions.
+    auto: bool,
+}
+
+/// Notices when the daemon is gone although nobody stopped it.
+#[derive(Default)]
+struct Fall {
+    since: Option<Instant>,
+    helped: Vec<Instant>,
+}
+
+impl Fall {
+    fn wants_help(&mut self, up: bool) -> bool {
+        // It takes this file along when it is told to stop.
+        if up || !glp_core::home_dir().join("control.json").exists() {
+            self.since = None;
+            return false;
+        }
+        // Usually its keeper is faster.
+        if self.since.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(5) {
+            return false;
+        }
+        self.since = None;
+        self.helped.retain(|t| t.elapsed() < Duration::from_secs(600));
+        self.helped.push(Instant::now());
+        self.helped.len() <= 3
+    }
 }
 
 impl Worker {
@@ -77,7 +119,16 @@ impl Worker {
         if self.poll().is_err() {
             self.act(Ask::Do(Command::Start));
         }
+        if let Some((gh, pushes)) = glp_client::update::before() {
+            for (on, command) in [(gh, Command::RouteGh(true)), (pushes, Command::RoutePushes(true))] {
+                if on {
+                    self.act(Ask::Do(command));
+                }
+            }
+        }
+        let mut looked = None::<Instant>;
         let mut route_checked = None::<Instant>;
+        let mut fall = Fall::default();
         loop {
             if route_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
                 self.tell(News::Route(glp_core::route::current()));
@@ -94,11 +145,52 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            if self.poll().is_err() && std::mem::take(&mut self.online) {
+            let up = self.poll().is_ok();
+            if !up && std::mem::take(&mut self.online) {
                 self.tell(News::Offline);
+            }
+            if up && self.auto && looked.is_none_or(|t| t.elapsed() > Duration::from_secs(86400)) {
+                looked = Some(Instant::now());
+                self.newer(false);
+            }
+            if fall.wants_help(up) {
+                let _ = self.client.run(Command::Start);
             }
             self.follow();
         }
+    }
+
+    /// Beside the rest, because GitHub can take its time.
+    fn newer(&self, by_hand: bool) {
+        let (out, ctx) = (self.out.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let news = match glp_client::update::look() {
+                Ok(v) => News::Newer(v),
+                Err(e) if by_hand => News::Problem(format!("Could not look for a new version. {e}")),
+                Err(_) => return,
+            };
+            let _ = out.send(news);
+            ctx.request_repaint();
+        });
+    }
+
+    fn update(&self, version: String) {
+        let (out, ctx) = (self.out.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let tell = |news| {
+                let _ = out.send(news);
+                ctx.request_repaint();
+            };
+            tell(News::Updating(Some("Downloading")));
+            let result = glp_client::update::download(&version).and_then(|setup| {
+                tell(News::Updating(Some("Installing")));
+                glp_client::update::install(&setup)
+            });
+            tell(News::Updating(None));
+            if let Err(e) = result {
+                tell(News::Problem(format!("Could not update. {e}")));
+            }
+        });
     }
 
     fn follow(&mut self) {
@@ -128,6 +220,8 @@ impl Worker {
                 let detail = self.client.detail(id);
                 self.tell(News::Detail(id, detail.map(Box::new)));
             }
+            Ask::Newer => self.newer(true),
+            Ask::Update(version) => self.update(version),
             Ask::Quit => {
                 // A daemon that is gone already must not keep the app here.
                 let _ = self.client.run(Command::Stop);
@@ -144,6 +238,7 @@ impl Worker {
             return self.poll();
         }
         self.started = state.started;
+        self.auto = state.settings.look_for_updates;
         let news = !self.online || state.rev != self.since || self.since == 0;
         self.since = state.rev;
         self.online = true;

@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "gh-local-proxy"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "eframe",
  "egui_extras",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "gh-proxyd"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "glp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "clap",
  "glp-client",
@@ -1565,17 +1565,18 @@ dependencies = [
 
 [[package]]
 name = "glp-client"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glp-core",
  "serde_json",
+ "sha2",
  "ureq",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "glp-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",

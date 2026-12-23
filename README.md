@@ -35,8 +35,11 @@ Closing the window puts the app in the tray, next to the clock, and the daemon
 keeps working. Click the icon to open the window again. An orange dot means that
 a change waits for your approval. **Quit and stop the daemon** in the icon's menu
 ends both. Stopping the daemon, there or under *Proxy and setup*, also sends
-`gh` and `git` straight to GitHub again. If the daemon was killed
-and `gh` or `git push` cannot connect, run:
+`gh` and `git` straight to GitHub again.
+
+If the daemon crashes, it is started again. If that does not help within a few
+tries, `gh` and `git` are sent straight to GitHub. Should they still fail to
+connect, for example because the computer lost power, open the app or run:
 
     target\release\gh-proxyd.exe unroute
 
@@ -63,6 +66,9 @@ and `gh` or `git push` cannot connect, run:
   pushes and deletions are named as such.
 - **Work locally:** repositories, issues and pull requests on this PC only, and
   one button that plays all of it back to GitHub.
+
+The app asks GitHub once a day for a new version, unless you turn that off, and
+installs it when you press **Update**. A copy from the zip links to the release page.
 
 The *Guides* tab has the steps for each setup, with your own addresses filled in.
 
@@ -162,6 +168,11 @@ plays it back to GitHub in order. If there is no such repository on GitHub, it i
 made, private unless you asked for a public one. The next *Push all* sends only
 what is new.
 
+To keep a branch here, untick it above *Push all*, or run
+`glp repo branch NAME BRANCH off`. It stays until you turn it on again, and then goes
+with everything that happened since. A branch that an unsent pull request needs
+always goes along.
+
 - GitHub gives its own numbers, so an issue can get another one. Mentions like
   `#3` in texts are changed to match. Everything is dated the day it is sent and
   is in your name.
@@ -251,7 +262,9 @@ For a single command, add `-R local.pc/NAME` or `-R OWNER/NAME`.
 | `glp repo list`, `new`, `add`, `show NAME` | Local repositories |
 | `glp repo workflows NAME on` | Run its workflows here, or one with `--file`. With `--github` it is about GitHub Actions |
 | `glp repo push-all NAME` | Play everything back to GitHub |
+| `glp repo branch NAME BRANCH off` | Keep a branch out of it |
 | `glp settings` | Show or change settings |
+| `glp update` | Whether there is a new version |
 
 On Linux, unpack the `tar.gz` from the release page (64-bit Intel or AMD, glibc
 2.35 or newer, such as Ubuntu 22.04). Keep `glp` and `gh-proxyd` in one folder:
@@ -278,7 +291,8 @@ Then run `systemctl --user enable --now gh-local-proxy`, and
 
 ## Other machines
 
-Turn on *Accept machines on the network* and follow the steps shown there. Each
+Turn on *Accept machines on the network* under *Proxy and setup* and follow the
+steps shown there. The steps to undo it on a machine are there too. Each
 machine needs the access key and has to trust `ca.pem`, a certificate that only
 works for `api.github.com` and `uploads.github.com`. Keep `ca-key.pem` private.
 
@@ -306,7 +320,7 @@ the only copy.
 | --- | --- |
 | `crates/core` | Shared types and rules: limits, reads and writes, hiding secrets |
 | `crates/daemon` | The proxy, and the GitHub stand-in for local repositories (`gql`, `api`, `forge`). Kept pushes are in `queue`, *Push all* in `journal` and `play` |
-| `crates/client` | Commands to the daemon, shared by the app and `glp` |
+| `crates/client` | Commands to the daemon, and updates, shared by the app and `glp` |
 | `crates/cli` | `glp` |
 | `crates/app` | The egui app |
 

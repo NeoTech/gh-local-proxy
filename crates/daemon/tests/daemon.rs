@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,19 @@ fn github(answer: impl Fn(&str, &str, usize) -> (u16, String, Vec<u8>) + Send + 
     (url, seen)
 }
 
+/// A port for a daemon to take in a moment. Below those that the system hands
+/// out by itself, or one of its connections could be faster.
+fn free() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let begin = std::process::id() as u16 % 80 * 100;
+    loop {
+        let port = 20000 + begin + NEXT.fetch_add(1, Ordering::Relaxed);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 struct Daemon {
     child: Child,
     home: PathBuf,
@@ -116,7 +129,6 @@ impl Daemon {
         // belong to a local repository.
         std::env::set_current_dir(std::env::temp_dir()).unwrap();
         std::fs::create_dir_all(&home).unwrap();
-        let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let mut settings = Settings { port: free(), ..Default::default() };
         settings.throttle.write_gap_ms = 0;
         change(&mut settings);
@@ -125,7 +137,6 @@ impl Daemon {
     }
 
     fn run(home: PathBuf, upstream: &str) -> Self {
-        let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let child = program(proxyd())
             .env("GH_LOCAL_PROXY_HOME", &home)
             .env("GH_LOCAL_PROXY_CONTROL_PORT", free().to_string())
@@ -1820,4 +1831,51 @@ fn a_workflow_can_be_switched_on_github() {
     assert_eq!(d.ask("POST /local/w/workflow", r#"{"file":"w.yml","github":true}"#).0, 200);
     let r = settled();
     assert!(r.flows[0].github == Some(false) && r.flows_error.as_ref().is_some_and(|e| e.contains("No rights")), "{r:?}");
+}
+
+#[test]
+fn branches_can_stay_here() {
+    let home = std::env::temp_dir().join(format!("glp-{}-stay", std::process::id()));
+    let (url, _hub) = Hub { dir: home.join("hub"), ..Default::default() }.serve();
+    let d = Daemon::start("stay", &url, |s| (s.work_locally, s.throttle.write_gap_ms) = (true, 0));
+    let g = Gh::new(&d, Default::default());
+    let w = &g.0;
+    g.gh(&["repo", "create", "app", "--public", "--source", ".", "--push"]);
+    g.branch("side", "side.txt", "1");
+    let there = |b: &str| {
+        let out = program("git").args(["--git-dir", &home.join("hub/me/app.git").to_string_lossy(), "rev-parse", "-q", "--verify", b]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let choose = |name: &str, goes: bool| d.ask("POST /local/app/branch", &serde_json::json!({ "name": name, "goes": goes }).to_string()).0;
+    let out = || d.state().local[0].outbox.clone();
+    assert!(out().branches.iter().all(|b| b.goes) && out().branches.len() == 2);
+    assert_eq!((choose("side", false), choose("nope", false)), (200, 400));
+    assert_eq!(push_all(&d, "{}"), None);
+    assert!(there("main") == w.git(&["rev-parse", "origin/main"]) && there("side").is_empty());
+    let o = out();
+    assert!(o.count == 0 && o.branches.len() == 1 && !o.branches[0].goes, "{o:?}");
+
+    // It goes on here, while others are sent.
+    w.commit("more");
+    w.git(&["push", "-q", "origin", "side"]);
+    w.git(&["checkout", "-q", "main"]);
+    w.commit("other");
+    w.git(&["push", "-q", "origin", "main"]);
+    assert_eq!(push_all(&d, "{}"), None);
+    assert!(there("main") == w.git(&["rev-parse", "main"]) && there("side").is_empty() && out().count == 0);
+    // Later it goes after all, with everything since.
+    assert_eq!(choose("side", true), 200);
+    assert_eq!(out().steps, ["Push side"]);
+    assert_eq!(push_all(&d, "{}"), None);
+    assert_eq!(there("side"), w.git(&["rev-parse", "side"]));
+    assert!(out().branches.is_empty());
+
+    // A pull request takes its branch along.
+    g.branch("fix", "fix.txt", "1");
+    assert_eq!(choose("fix", false), 200);
+    g.gh(&["pr", "create", "-t", "Fix", "-b", "", "--base", "main"]);
+    assert_eq!(out().branches.iter().map(|b| (b.goes, b.needed)).collect::<Vec<_>>(), [(true, Some(1))]);
+    assert_eq!(choose("fix", false), 400);
+    assert_eq!(push_all(&d, "{}"), None);
+    assert_eq!(there("fix"), w.git(&["rev-parse", "fix"]));
 }

@@ -27,7 +27,7 @@ pub struct Playback {
 /// The answer's status, when there was one, and what gh said.
 pub type No = (Option<u16>, String);
 
-pub fn outbox(state: &State, repo: &str, upstream: String, public: bool, steps: &[Step]) -> Outbox {
+pub fn outbox(state: &State, repo: &str, upstream: String, public: bool, steps: &[Step], branches: Vec<glp_core::OutBranch>) -> Outbox {
     let play = state.plays.lock().unwrap().get(&repo.to_ascii_lowercase()).cloned().unwrap_or_default();
     Outbox {
         count: steps.len(),
@@ -37,6 +37,7 @@ pub fn outbox(state: &State, repo: &str, upstream: String, public: bool, steps: 
         running: play.running,
         done: play.done,
         error: play.error,
+        branches,
     }
 }
 
@@ -176,10 +177,10 @@ impl Player {
             // What belongs to a skipped issue has nowhere to go.
             let lost = !matches!(step.act, Act::Create { .. }) && step.act.number().is_some_and(|n| !names.items.contains_key(&n));
             let how = match std::mem::take(&mut skip) || lost {
-                true => Played { skipped: true, real: None },
+                true => Played { skipped: true, ..Default::default() },
                 false => {
                     let real = self.step(&step, &names).await.map_err(|e| format!("{}: {e}", step.act.words()))?;
-                    Played { real, skipped: false }
+                    Played { real, ..Default::default() }
                 }
             };
             self.state.forge().played(&self.key, &step, true, &how).map_err(|e| e.text)?;
@@ -334,7 +335,7 @@ impl Player {
                     }
                 };
                 // The rest of it can fail by itself.
-                self.state.forge().played(&self.key, step, false, &Played { real: Some(n), skipped: false }).map_err(|e| e.text)?;
+                self.state.forge().played(&self.key, step, false, &Played { real: Some(n), ..Default::default() }).map_err(|e| e.text)?;
                 if !labels.is_empty() {
                     self.here("PUT", &format!("/issues/{n}/labels"), Some(json!({ "labels": labels }))).await.map_err(text)?;
                 }

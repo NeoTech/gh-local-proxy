@@ -12,6 +12,7 @@ mod git;
 mod gql;
 mod hook;
 mod journal;
+mod keep;
 mod listen;
 mod local;
 mod play;
@@ -20,8 +21,8 @@ mod queue;
 mod runner;
 mod runs;
 mod state;
-mod there;
 mod store;
+mod there;
 mod tls;
 mod tree;
 mod zip;
@@ -29,7 +30,8 @@ mod zip;
 use state::State;
 use std::sync::Arc;
 
-const HELP: &str = "gh-proxyd            run the daemon
+const HELP: &str = "gh-proxyd            run the daemon in this terminal
+gh-proxyd start      run it in the background, and again if it ever crashes
 gh-proxyd route      send gh on this computer through the proxy
 gh-proxyd route-git  send git pushes on this computer through the proxy
 gh-proxyd unroute    let gh and git talk to GitHub directly again";
@@ -41,7 +43,9 @@ fn main() {
         None => run(),
         Some("route") => glp_core::route::enable(&socket),
         Some("route-git") => route_git(&home),
-        Some("unroute") => glp_core::route::disable(&socket).and(glp_core::route::git_disable()).and(glp_core::route::local_disable()),
+        Some("unroute") => unroute(&socket).and(glp_core::route::local_disable()),
+        Some("start") => keep::start(),
+        Some("keep") => keep::keep(),
         // Started by git when a push arrives.
         Some("hook") => hook::run(),
         _ => {
@@ -53,6 +57,10 @@ fn main() {
         eprintln!("gh-proxyd: {e}");
         std::process::exit(1);
     }
+}
+
+fn unroute(socket: &std::path::Path) -> Result<(), String> {
+    glp_core::route::disable(socket).and(glp_core::route::git_disable())
 }
 
 /// Such as systemd asks a service to stop.
@@ -86,10 +94,11 @@ fn run() -> Result<(), String> {
         }
         let control = control::bind().await?;
         let state = Arc::new(State::open(home)?);
-        control::announce(&state, &control)?;
-        tokio::spawn(control::serve(state.clone(), control));
         runs::clean_up(&state);
         local::open(&state).await?;
+        // Not before the repositories are known: an early answer would lack them.
+        control::announce(&state, &control)?;
+        tokio::spawn(control::serve(state.clone(), control));
         tokio::spawn(local::keep_watching(state.clone()));
         queue::recover(&state).await;
         listen::socket(state.clone())?;
