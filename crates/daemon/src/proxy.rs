@@ -1,5 +1,6 @@
 //! Carries one request to GitHub and back.
 
+use crate::batch::{self, Flight, Outcome, Place, Way};
 use crate::caller::{self, Caller};
 use crate::state::{Cached, State};
 use bytes::Bytes;
@@ -77,6 +78,7 @@ impl Entry {
             log.stats.wait_ms += e.wait_ms;
             log.stats.throttled += (e.wait_ms > 0) as u64;
             log.stats.revalidated += (e.served == Served::Revalidated) as u64;
+            log.stats.shared += (e.served == Served::Shared) as u64;
             log.stats.from_memory += (e.served == Served::Memory) as u64;
             log.count_repo(&e);
             self.state.store.save(e);
@@ -100,15 +102,19 @@ impl Drop for Entry {
 }
 
 /// Gives the booked place back even when the client hangs up mid-request.
-struct Booking<'a> {
+pub struct Booking<'a> {
     state: &'a State,
     account: &'a str,
     resource: &'a str,
     open: bool,
 }
 
-impl Booking<'_> {
-    fn finish(mut self, status: Option<u16>, info: &LimitInfo, body: &[u8]) -> bool {
+impl<'a> Booking<'a> {
+    pub fn new(state: &'a State, account: &'a str, resource: &'a str) -> Self {
+        Self { state, account, resource, open: true }
+    }
+
+    pub fn finish(mut self, status: Option<u16>, info: &LimitInfo, body: &[u8]) -> bool {
         self.open = false;
         self.state.throttle.lock().unwrap().finish(self.account, self.resource, status, info, body, now())
     }
@@ -174,7 +180,7 @@ fn client_name(agent: &str) -> String {
     }
 }
 
-fn limits(headers: &HeaderMap) -> LimitInfo {
+pub fn limits(headers: &HeaderMap) -> LimitInfo {
     let number = |n: &str| text(headers, n).parse::<f64>().ok();
     // Reset times are in GitHub's time. This computer's clock may be off.
     let http_date = time::format_description::well_known::Rfc2822;
@@ -192,7 +198,7 @@ fn limits(headers: &HeaderMap) -> LimitInfo {
 }
 
 /// The body as text for the log and the limit check.
-fn unzip(headers: &HeaderMap, body: &Bytes) -> Bytes {
+pub fn unzip(headers: &HeaderMap, body: &Bytes) -> Bytes {
     use std::io::Read;
     if text(headers, "content-encoding") != "gzip" {
         return body.clone();
@@ -202,7 +208,7 @@ fn unzip(headers: &HeaderMap, body: &Bytes) -> Bytes {
     out.into()
 }
 
-fn upstream(host: &str, path: &str) -> String {
+pub fn upstream(host: &str, path: &str) -> String {
     // Lets the tests stand in for GitHub. Not in release builds.
     #[cfg(debug_assertions)]
     if let Ok(base) = std::env::var("GH_LOCAL_PROXY_UPSTREAM") {
@@ -277,6 +283,7 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
         bytes_up: stream.as_ref().map_or(body.len() as u64, |s| s.size_hint().lower()),
         bytes_down: 0,
         error: None,
+        batch: 0,
     };
     let id = {
         let mut log = state.log();
@@ -352,6 +359,62 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
         headers.remove(header::CONTENT_LENGTH);
     }
 
+    // Alike questions share one answer.
+    let mut flight = None;
+    while settings.batch && cacheable && !asked_etag && flight.is_none() {
+        match batch::board(&state, key, &account) {
+            Place::First(f) => flight = Some(f),
+            Place::Later(mut answer) => {
+                entry.update(|e| e.wait_reason = Some("The same request is under way".into()));
+                let Ok(c) = answer.wait_for(Option::is_some).await.map(|c| c.clone()) else { continue };
+                let Some(c) = c else { continue };
+                note_answer(&state, id, &c);
+                entry.close(|e| {
+                    e.phase = Phase::Done;
+                    e.served = Served::Shared;
+                    e.status = Some(c.status);
+                    e.bytes_down = c.body.len() as u64;
+                });
+                return Ok(from_cache(&c, None));
+            }
+        }
+    }
+    // Different ones may still fit into one request.
+    let mut _pass = None;
+    if let Some(f) = flight.as_ref().filter(|_| class.resource == "graphql" && method == "POST")
+        && let Some(query) = batch::read(&body)
+    {
+        let mut parts = vec![who.to_vec(), host.as_bytes().to_vec(), path.as_bytes().to_vec()];
+        for (name, value) in &headers {
+            if name != header::USER_AGENT {
+                parts.extend([name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec()]);
+            }
+        }
+        // Headers keep the order they came in.
+        let lane = hash(&parts.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let way = Way { lane, account: account.clone(), host: host.clone(), path: path.clone(), headers: headers.clone() };
+        match batch::ride(&state, id, way, query).await {
+            Some(Outcome::Answer { headers, body, size }) => {
+                let c = Cached { at: now(), account: account.clone(), etag: None, status: 200, headers, body };
+                if f.current() && !has_errors(&c.body) {
+                    state.remember(key, c.clone());
+                }
+                note_answer(&state, id, &c);
+                entry.close(|e| {
+                    e.phase = Phase::Done;
+                    e.served = Served::Batch;
+                    e.batch = size;
+                    e.status = Some(200);
+                    e.bytes_down = c.body.len() as u64;
+                });
+                f.share(c.clone());
+                return Ok(from_cache(&c, None));
+            }
+            Some(Outcome::Alone(p)) => _pass = Some(p),
+            None => {}
+        }
+    }
+
     let deadline = now() + settings.throttle.max_wait_secs as f64;
     let mut attempt = 0;
     loop {
@@ -361,13 +424,14 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
             true => Some(state.slots().acquire_owned().await?),
             false => None,
         };
-        if let Err(wait) = turn(&state, &entry, &account, class.resource, class.write, deadline).await {
+        if let Err(wait) = turn(&state, &|change| entry.update(change), &account, class.resource, class.write, deadline).await {
             let message = format!("{} Try again in {} s.", wait.0, wait.1);
             let mut r = entry.fail(StatusCode::TOO_MANY_REQUESTS, &message);
             r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait.1));
+            share_failure(&flight, &account, &r, &message);
             return Ok(r);
         }
-        let booking = Booking { state: &state, account: &account, resource: class.resource, open: true };
+        let booking = Booking::new(&state, &account, class.resource);
         entry.update(|e| e.phase = Phase::Sent);
 
         let streaming = stream.is_some();
@@ -389,7 +453,10 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
                 let e = e.without_url();
                 let cause = std::iter::successors(std::error::Error::source(&e), |e| e.source()).last();
                 let cause = cause.map_or(e.to_string(), |c| c.to_string());
-                return Ok(entry.fail(StatusCode::BAD_GATEWAY, &format!("could not reach {host}: {cause}")));
+                let message = format!("could not reach {host}: {cause}");
+                let r = entry.fail(StatusCode::BAD_GATEWAY, &message);
+                share_failure(&flight, &account, &r, &message);
+                return Ok(r);
             }
         };
         let status = res.status();
@@ -433,8 +500,10 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
                 from_cache(c, Some(&back))
             }
             _ => {
-                let clean = !plain.windows(9).any(|w| w == b"\"errors\":");
-                if cacheable && status == StatusCode::OK && method != "HEAD" && (class.resource != "graphql" || clean) {
+                let clean = class.resource != "graphql" || !has_errors(&plain);
+                // A change since the question makes the answer old.
+                let clean = clean && flight.as_ref().is_none_or(Flight::current);
+                if cacheable && status == StatusCode::OK && method != "HEAD" && clean {
                     let etag = back.get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
                     let mut headers = back.clone();
                     headers.remove(header::CONTENT_LENGTH);
@@ -460,6 +529,13 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
             };
         }
         let code = reply.status().as_u16();
+        if let Some(f) = &flight {
+            let body = match (&revalidate, served) {
+                (Some(c), Served::Revalidated) => c.body.clone(),
+                _ => data.clone(),
+            };
+            f.share(Cached { at: now(), account: account.clone(), etag: None, status: code, headers: reply.headers().clone(), body });
+        }
         entry.close(|e| {
             e.phase = Phase::Done;
             e.status = Some(code);
@@ -468,6 +544,25 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
         });
         return Ok(reply);
     }
+}
+
+fn has_errors(plain: &[u8]) -> bool {
+    plain.windows(9).any(|w| w == b"\"errors\":")
+}
+
+/// Everybody who waits for the same would only fail the same way.
+fn share_failure(flight: &Option<Flight>, account: &str, r: &Response<Body>, message: &str) {
+    if let Some(f) = flight {
+        let body = serde_json::json!({ "message": format!("GH Local Proxy: {message}") }).to_string().into();
+        f.share(Cached { at: now(), account: account.to_owned(), etag: None, status: r.status().as_u16(), headers: r.headers().clone(), body });
+    }
+}
+
+fn note_answer(state: &State, id: u64, c: &Cached) {
+    let mut log = state.log();
+    let d = log.detail(id);
+    d.response_headers = shown(&c.headers);
+    d.response_body = redact::body(&unzip(&c.headers, &c.body), false, SHOW);
 }
 
 /// Questions about gh's user or GitHub's abilities, with nothing private in them.
@@ -530,9 +625,12 @@ fn next_page(path: &str) -> String {
     format!("{plain}?{}", rest.join("&"))
 }
 
+/// Changes the log entries of those who wait.
+pub type Note<'a> = &'a (dyn Fn(&mut dyn FnMut(&mut Exchange)) + Sync);
+
 /// Waits until the rules let the request go. Requests for the same quota queue
 /// up in order. The error is the reason and how many seconds are left.
-async fn turn(state: &State, entry: &Entry, account: &str, resource: &str, write: bool, deadline: f64) -> Result<(), (&'static str, u64)> {
+pub async fn turn(state: &State, note: Note<'_>, account: &str, resource: &str, write: bool, deadline: f64) -> Result<(), (&'static str, u64)> {
     let queue = {
         let mut turns = state.turns.lock().unwrap();
         turns.entry((account.to_owned(), resource.to_owned())).or_default().clone()
@@ -551,16 +649,16 @@ async fn turn(state: &State, entry: &Entry, account: &str, resource: &str, write
             // Queueing behind someone else's wait counts too.
             let ms = begun.elapsed().as_millis() as u64;
             if waited || ms > 50 {
-                entry.update(|e| e.wait_ms += ms);
+                note(&mut |e| e.wait_ms += ms);
             }
             return Ok(());
         };
         if until > deadline {
-            entry.update(|e| e.wait_ms += begun.elapsed().as_millis() as u64);
+            note(&mut |e| e.wait_ms += begun.elapsed().as_millis() as u64);
             return Err((reason_text(reason), (until - now()).ceil().max(1.0) as u64));
         }
         waited = true;
-        entry.update(|e| {
+        note(&mut |e| {
             e.phase = Phase::Throttled;
             e.wait_reason = Some(reason.to_owned());
         });

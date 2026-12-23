@@ -15,6 +15,11 @@ pub struct Settings {
     pub etag_cache: bool,
     /// Answer an identical read from memory for this many seconds. 0 is off.
     pub reuse_secs: u32,
+    /// Overlapping identical reads share one request, and GraphQL reads that
+    /// pile up go out as one.
+    pub batch: bool,
+    /// How long reads gather at most while another one is under way.
+    pub batch_ms: u32,
     /// Keep writes waiting until they are approved in the app.
     pub hold_writes: bool,
     pub keep_days: u32,
@@ -35,6 +40,8 @@ impl Default for Settings {
             throttle: ThrottleSettings::default(),
             etag_cache: true,
             reuse_secs: 0,
+            batch: true,
+            batch_ms: 1000,
             hold_writes: false,
             keep_days: 7,
             hold_pushes: true,
@@ -97,6 +104,10 @@ pub enum Served {
     Memory,
     /// About a local repository, answered here.
     Local,
+    /// The same read was under way already.
+    Shared,
+    /// Sent together with other reads.
+    Batch,
 }
 
 /// One request as shown in the app. `rev` grows on every change.
@@ -128,6 +139,9 @@ pub struct Exchange {
     pub bytes_up: u64,
     pub bytes_down: u64,
     pub error: Option<String>,
+    /// How many reads were sent together. 0 when it went alone.
+    #[serde(default)]
+    pub batch: u32,
 }
 
 /// Headers and bodies. Kept in memory only.
@@ -151,6 +165,7 @@ pub struct QuotaView {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Stats {
     pub requests: u64,
     pub writes: u64,
@@ -159,7 +174,19 @@ pub struct Stats {
     pub throttled: u64,
     pub wait_ms: u64,
     pub limit_hits: u64,
+    /// Reads answered along with an identical one.
+    pub shared: u64,
+    /// Reads that were sent together, in so many requests.
+    pub batched: u64,
+    pub batches: u64,
     pub bytes_down: u64,
+}
+
+impl Stats {
+    /// Requests that GitHub never got to see.
+    pub fn saved(&self) -> u64 {
+        self.from_memory + self.shared + self.batched.saturating_sub(self.batches)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

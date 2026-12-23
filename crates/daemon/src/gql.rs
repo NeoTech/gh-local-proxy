@@ -42,7 +42,7 @@ pub struct Doc {
     fragments: HashMap<String, (String, Vec<Sel>)>,
 }
 
-fn tokens(text: &str) -> Result<Vec<String>, String> {
+pub fn tokens(text: &str) -> Result<Vec<String>, String> {
     let b = text.as_bytes();
     let (mut out, mut i) = (Vec::new(), 0);
     while i < b.len() {

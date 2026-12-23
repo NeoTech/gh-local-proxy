@@ -2,6 +2,7 @@
 //! TCP, and the desktop app over a control port on loopback.
 
 mod api;
+mod batch;
 mod caller;
 mod control;
 mod expr;

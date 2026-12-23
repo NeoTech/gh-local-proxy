@@ -132,9 +132,11 @@ pub fn outcome(e: &Exchange) -> (String, Color32) {
         Phase::Done => {
             let status = e.status.unwrap_or(0);
             match e.served {
+                _ if status >= 400 => (status.to_string(), RED),
                 Served::Revalidated => (format!("{status} unchanged"), GREEN),
                 Served::Memory => (format!("{status} reused"), GREEN),
-                Served::GitHub | Served::Local if status >= 400 => (status.to_string(), RED),
+                Served::Shared => (format!("{status} shared"), GREEN),
+                Served::Batch => (format!("{status} batch of {}", e.batch), GREEN),
                 Served::Local => (format!("{status} this PC"), GREEN),
                 Served::GitHub => (status.to_string(), TEXT),
             }

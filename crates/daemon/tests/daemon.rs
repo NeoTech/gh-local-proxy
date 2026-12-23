@@ -1199,3 +1199,150 @@ fn existing_projects_can_be_added() {
     assert_eq!(status, 400, "{said}");
     assert!(!d.home.join("repos/shallow.git").exists() && d.state().local.len() == 2);
 }
+
+/// A stand-in that takes its time and understands merged queries. It keeps the
+/// GraphQL texts it was sent.
+fn slow_github(ms: u64) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                while let Some((first, _, body)) = read_message(&mut r) {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let q = v["query"].as_str().unwrap_or("").to_owned();
+                    log.lock().unwrap().push((first, q.clone()));
+                    std::thread::sleep(Duration::from_millis(ms));
+                    // Every "key : item ( id : N )" gets N back.
+                    let (mut data, mut errors) = (serde_json::Map::new(), Vec::new());
+                    let t: Vec<&str> = q.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|t| !t.is_empty()).collect();
+                    for w in t.windows(4).filter(|w| w[1] == "item") {
+                        match w[3] {
+                            "404" => {
+                                data.insert(w[0].into(), serde_json::Value::Null);
+                                errors.push(serde_json::json!({"type": "NOT_FOUND", "path": [w[0]], "message": "none"}));
+                            }
+                            n => drop(data.insert(w[0].into(), n.into())),
+                        }
+                    }
+                    let mut all = serde_json::json!({ "data": data });
+                    if !errors.is_empty() {
+                        all["errors"] = errors.into();
+                    }
+                    if q.contains("broken") {
+                        all = serde_json::json!({"errors": [{"path": ["query", "broken"], "message": "no such field"}]});
+                    }
+                    let body = all.to_string();
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+fn item(n: usize) -> String {
+    serde_json::json!({ "query": format!("query Q {{ a: item(id: {n}) }}") }).to_string()
+}
+
+#[test]
+fn reads_that_pile_up_go_as_one_query() {
+    let (url, seen) = slow_github(400);
+    let d = Daemon::start("batch", &url, |_| {});
+    let texts = |from: usize| seen.lock().unwrap()[from..].iter().map(|(_, q)| q.clone()).collect::<Vec<_>>();
+    let all = |bodies: Vec<String>| -> Vec<serde_json::Value> {
+        std::thread::scope(|s| {
+            let first = s.spawn(|| d.send("POST /graphql", &item(1)));
+            std::thread::sleep(Duration::from_millis(120));
+            let rest: Vec<_> = bodies.iter().map(|b| s.spawn(|| d.send("POST /graphql", b))).collect();
+            assert_eq!(first.join().unwrap().body, br#"{"data":{"a":"1"}}"#);
+            rest.into_iter().map(|r| serde_json::from_slice(&r.join().unwrap().body).unwrap()).collect()
+        })
+    };
+    // Eight different ones behind the first: two requests in all.
+    let mut bodies: Vec<_> = (2..9).map(item).collect();
+    bodies.push(item(404));
+    let got = all(bodies);
+    for (i, v) in got[..7].iter().enumerate() {
+        assert_eq!(*v, serde_json::json!({"data": {"a": (i + 2).to_string()}}));
+    }
+    assert_eq!(got[7], serde_json::json!({"data": {"a": null}, "errors": [{"type": "NOT_FOUND", "path": ["a"], "message": "none"}]}));
+    // The first went as it was written.
+    assert_eq!((texts(0).len(), texts(0)[0].as_str()), (2, "query Q { a: item(id: 1) }"));
+    let s = d.state();
+    assert_eq!((s.stats.batches, s.stats.batched, s.stats.saved()), (1, 8, 7));
+    assert_eq!(s.changed.iter().filter(|e| e.served == Served::Batch && e.batch == 8 && e.phase == Phase::Done).count(), 8);
+
+    // One that GitHub does not understand gets its own error; the others work.
+    let bad = r#"{"query":"{ broken }"}"#.to_owned();
+    let from = texts(0).len();
+    let got = all(vec![item(20), bad, item(21)]);
+    assert_eq!((&got[0]["data"]["a"], &got[2]["data"]["a"]), (&"20".into(), &"21".into()));
+    assert_eq!(got[1]["errors"][0]["message"], "no such field");
+    assert_eq!(texts(from).len(), 5);
+
+    // Changes never travel together.
+    let from = texts(0).len();
+    all((30..33).map(|n| item(n).replace("query Q", "mutation M")).collect());
+    assert_eq!(texts(from).iter().filter(|q| q.starts_with("mutation M")).count(), 3);
+
+    let mut set = d.state().settings;
+    set.batch = false;
+    d.ask("POST /settings", &serde_json::to_string(&set).unwrap());
+    let from = texts(0).len();
+    all((40..44).map(item).collect());
+    assert_eq!(texts(from).len(), 5);
+}
+
+#[test]
+fn same_reads_share_one_request() {
+    let (url, seen) = slow_github(600);
+    let d = Daemon::start("share", &url, |_| {});
+    let count = || seen.lock().unwrap().len();
+    std::thread::scope(|s| {
+        // The one who asks first hangs up. Somebody else takes over.
+        let first = d.open("GET /repos/o/r/pulls", "");
+        std::thread::sleep(Duration::from_millis(100));
+        let rest: Vec<_> = (0..6).map(|_| s.spawn(|| d.send("GET /repos/o/r/pulls", ""))).collect();
+        std::thread::sleep(Duration::from_millis(150));
+        drop(first);
+        for r in rest {
+            assert_eq!(r.join().unwrap().status, 200);
+        }
+    });
+    assert_eq!((count(), d.state().stats.shared), (2, 5));
+
+    // After a change nobody gets an answer from before it.
+    std::thread::scope(|s| {
+        let write = s.spawn(|| d.send("POST /repos/o/r/issues", "{}"));
+        std::thread::sleep(Duration::from_millis(400));
+        let old = s.spawn(|| d.send("GET /repos/o/r/issues", ""));
+        write.join().unwrap();
+        d.send("GET /repos/o/r/issues", "");
+        old.join().unwrap();
+    });
+    assert_eq!((count(), d.state().stats.shared), (5, 5));
+}
+
+#[test]
+fn waiting_reads_gather_while_the_limits_hold_them() {
+    let (url, seen) = slow_github(20);
+    let d = Daemon::start("gather", &url, |s| s.throttle.max_concurrent = 1);
+    std::thread::scope(|s| {
+        // Takes the only place there is.
+        let busy: Vec<_> = (0..25).map(|n| s.spawn({ let d = &d; move || d.send(&format!("GET /repos/o/r/issues/{n}"), "") })).collect();
+        std::thread::sleep(Duration::from_millis(60));
+        let reads: Vec<_> = (1..13).map(|n| s.spawn({ let d = &d; move || (n, d.send("POST /graphql", &item(n))) })).collect();
+        for r in reads {
+            let (n, r) = r.join().unwrap();
+            assert_eq!(String::from_utf8(r.body).unwrap(), format!(r#"{{"data":{{"a":"{n}"}}}}"#));
+        }
+        busy.into_iter().for_each(|b| drop(b.join()));
+    });
+    let sent = seen.lock().unwrap().iter().filter(|(_, q)| !q.is_empty()).count();
+    assert!(sent <= 4, "{sent}");
+}

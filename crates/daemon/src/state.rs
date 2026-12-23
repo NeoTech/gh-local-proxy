@@ -38,6 +38,7 @@ pub struct State {
     /// Jobs share the computer.
     pub job_slots: Semaphore,
     pub groups: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub batches: crate::batch::Batches,
     log: Mutex<Log>,
     cache: Mutex<Cache>,
 }
@@ -138,6 +139,7 @@ impl State {
             running: Default::default(),
             job_slots: Semaphore::new(2),
             groups: Default::default(),
+            batches: Default::default(),
             log: Mutex::new(log),
             cache: Default::default(),
             home,
@@ -178,6 +180,7 @@ impl State {
             }
             std::fs::create_dir_all(f).map_err(|e| format!("{}: {e}", f.display()))?;
         }
+        new.batch_ms = new.batch_ms.min(10_000);
         new.throttle.max_concurrent = new.throttle.max_concurrent.clamp(1, 100);
         self.settings.send_replace(new);
         self.save_settings()
@@ -218,6 +221,7 @@ impl State {
 
     /// After a write, answers from memory could be wrong. ETags stay valid.
     pub fn expire(&self, account: &str) {
+        self.batches.expire(account);
         for entry in self.cache.lock().unwrap().map.values_mut() {
             if entry.account == account {
                 entry.at = 0.0;

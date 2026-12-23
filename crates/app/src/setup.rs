@@ -151,6 +151,14 @@ fn answers(ui: &mut Ui, set: &mut Settings) {
         setting(ui, "Ask GitHub only for what changed", "Repeated REST reads cost nothing when the answer is the same. Always up to date.", |ui| {
             switch(ui, &mut set.etag_cache, "Ask GitHub only for what changed");
         });
+        setting(ui, "Batch reads", "Identical reads at the same time share one request. Different GraphQL reads that pile up go out as one, up to 10.", |ui| {
+            switch(ui, &mut set.batch, "Batch reads");
+        });
+        if set.batch {
+            setting(ui, "Gather for at most", "A lone read goes at once. The next ones gather while it is under way, up to this long.", |ui| {
+                ui.add(DragValue::new(&mut set.batch_ms).range(0..=10_000).speed(20).suffix(" ms"));
+            });
+        }
         setting(ui, "Reuse identical answers for", "Helps when several agents ask the same thing. Answers can be this old. 0 turns it off.", |ui| {
             ui.add(DragValue::new(&mut set.reuse_secs).range(0..=300).suffix(" s"));
         });

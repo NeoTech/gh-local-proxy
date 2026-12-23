@@ -160,15 +160,23 @@ impl App {
 
 fn numbers(ui: &mut Ui, s: &Snapshot) {
     let st = &s.stats;
-    let free = st.revalidated + st.from_memory;
+    let free = st.revalidated + st.from_memory + st.shared;
+    let mut requests = plural(st.writes, "change", "changes");
+    if st.saved() > 0 {
+        requests += &format!(". GitHub was spared {}", st.saved());
+    }
+    let batches = match st.batches {
+        0 => "Cost no quota".into(),
+        n => format!("Cost no quota. {} more went in {}", st.batched, plural(n, "batch", "batches")),
+    };
     let hits: (String, Color32) = match st.limit_hits {
         0 => ("GitHub never refused".into(), GREEN),
         n => (format!("GitHub refused {n}×"), AMBER),
     };
     ui.columns(4, |c| {
         let all = [
-            ("Requests", st.requests.to_string(), (plural(st.writes, "change", "changes"), DIM)),
-            ("Free answers", free.to_string(), ("Cost no quota".into(), DIM)),
+            ("Requests", st.requests.to_string(), (requests, DIM)),
+            ("Free answers", free.to_string(), (batches, DIM)),
             ("Paced", st.throttled.to_string(), (format!("Waited {} in all", millis(st.wait_ms)), DIM)),
             ("Limit refusals", st.limit_hits.to_string(), hits),
         ];

@@ -37,7 +37,7 @@ fn matches(e: &Exchange, kind: Kind, words: &str) -> bool {
         Kind::Problems => {
             matches!(e.phase, Phase::Failed | Phase::Rejected) || e.error.is_some() || e.status.is_some_and(|s| s >= 400)
         }
-        Kind::Free => matches!(e.served, Served::Revalidated | Served::Memory),
+        Kind::Free => matches!(e.served, Served::Revalidated | Served::Memory | Served::Shared),
     };
     let has = |s: &str| s.to_lowercase().contains(words);
     let any = |s: &Option<String>| s.as_deref().is_some_and(has);

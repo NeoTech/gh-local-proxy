@@ -215,6 +215,7 @@ pub fn blank(host: String, client: String) -> Exchange {
         account: String::new(),
         phase: Phase::Tunnel,
         served: Served::GitHub,
+        batch: 0,
         status: None,
         wait_ms: 0,
         wait_reason: None,

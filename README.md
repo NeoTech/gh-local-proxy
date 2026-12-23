@@ -31,6 +31,12 @@ and `gh` or `git push` cannot connect, run:
 - **Pacing:** limits requests per minute and at the same time, keeps a gap
   between changes, spreads requests out when the quota gets low, and waits and
   retries when GitHub refuses.
+- **Batches:** identical reads at the same time share one request. GraphQL
+  reads (`gh pr`, `gh issue`, `gh repo`) that pile up go to GitHub as one query,
+  up to 10, and each `gh` gets its own answer. A lone read is not delayed.
+  Changes always go one by one. GitHub has no way to combine different REST
+  reads (`gh run`, `gh api repos/…`), so those are only shared and paced. Large
+  queries cost about the same quota together as apart; small ones cost less.
 - **Free answers:** repeated REST reads are checked with an ETag, which costs no
   quota when nothing changed. Identical answers can also be reused for some
   seconds (off by default).
