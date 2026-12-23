@@ -1,0 +1,50 @@
+# Runs on GitHub, and on your own PC in a local repository of GH Local Proxy.
+name: Build
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Test
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Versions
+        run: cargo --version && git --version && gh --version
+      - name: Build
+        run: cargo build --locked --workspace --all-targets
+      - name: Test
+        run: cargo test --locked --workspace
+
+  build:
+    name: Release build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --locked --release --workspace
+      - name: Start the programs
+        run: target/release/glp.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gh-local-proxy-windows
+          path: |
+            target/release/gh-local-proxy.exe
+            target/release/gh-proxyd.exe
+            target/release/glp.exe
+          if-no-files-found: error
