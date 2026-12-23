@@ -15,24 +15,18 @@ function Invoke-Tool([string]$What, [scriptblock]$Do) {
     if ($LASTEXITCODE -ne 0) { throw "$What failed" }
 }
 
-# GitHub's ssh does not always answer. Gives up on a dead connection and tries again.
-function Invoke-GitHub([scriptblock]$Do) {
-    $before = $env:GIT_SSH_COMMAND
-    if (-not $before -and -not (git config core.sshCommand)) {
-        $env:GIT_SSH_COMMAND = 'ssh -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3'
+# Asks through gh, because GitHub's ssh does not always answer.
+function Read-GitHub([string]$Path, [string]$Pick) {
+    foreach ($try in 1..5) {
+        $said = gh api --hostname github.com "repos/$repo/$Path" --jq $Pick
+        if ($LASTEXITCODE -eq 0) { return $said }
+        Write-Host "GitHub did not answer (try $try of 5)"
+        Start-Sleep -Seconds 3
     }
-    try {
-        foreach ($try in 1..5) {
-            $said = & $Do
-            if ($LASTEXITCODE -eq 0) { return $said }
-            Write-Host "GitHub did not answer (try $try of 5)"
-            Start-Sleep -Seconds 3
-        }
-        throw 'GitHub cannot be reached'
-    }
-    finally { $env:GIT_SSH_COMMAND = $before }
+    throw 'GitHub cannot be reached'
 }
 
+$repo = 'NeoTech/gh-local-proxy'
 $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
 $tag = "v$version"
 $triple = 'x86_64-pc-windows-msvc'
@@ -52,9 +46,8 @@ if ($Publish) {
     # What is published must be what everybody can read.
     if (git status --porcelain) { throw 'There are changes that are not committed' }
     Write-Host '== Look at GitHub'
-    Invoke-GitHub { git fetch -q origin main }
-    if ((git rev-parse HEAD) -ne (git rev-parse origin/main)) { throw 'main on GitHub is not the same as here. Push first.' }
-    if (Invoke-GitHub { git ls-remote --tags origin $tag }) { throw "$tag exists already. Raise the version in Cargo.toml." }
+    if ((git rev-parse HEAD) -ne (Read-GitHub 'git/ref/heads/main' '.object.sha')) { throw 'main on GitHub is not the same as here. Push first.' }
+    if (@(Read-GitHub "git/matching-refs/tags/$tag" '.[].ref') -contains "refs/tags/$tag") { throw "$tag exists already. Raise the version in Cargo.toml." }
 }
 
 if (-not $SkipTests) { Invoke-Tool 'Test' { cargo test -q --workspace } }
@@ -145,5 +138,5 @@ if ($Publish) {
     $notesFile = Join-Path $dist 'notes.md'
     [IO.File]::WriteAllText($notesFile, $notes)
     $assets = (Get-ChildItem $out -File).FullName
-    Invoke-Tool "Publish $tag" { gh release create $tag $assets --repo NeoTech/gh-local-proxy --target (git rev-parse HEAD) --title "GH Local Proxy $version" --notes-file $notesFile }
+    Invoke-Tool "Publish $tag" { gh release create $tag $assets --repo $repo --target (git rev-parse HEAD) --title "GH Local Proxy $version" --notes-file $notesFile }
 }
