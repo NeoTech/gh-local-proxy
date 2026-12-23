@@ -1,0 +1,95 @@
+//! The proxy daemon. `gh` talks to it over a local socket, other machines over
+//! TCP, and the desktop app over a control port on loopback.
+
+mod api;
+mod caller;
+mod control;
+mod expr;
+mod flow;
+mod forge;
+mod git;
+mod gql;
+mod hook;
+mod listen;
+mod local;
+mod proxy;
+mod runner;
+mod runs;
+mod state;
+mod store;
+mod tls;
+mod tree;
+mod zip;
+
+use state::State;
+use std::sync::Arc;
+
+const HELP: &str = "gh-proxyd            run the daemon
+gh-proxyd route      send gh on this computer through the proxy
+gh-proxyd route-git  send git pushes on this computer through the proxy
+gh-proxyd unroute    let gh and git talk to GitHub directly again";
+
+fn main() {
+    let home = glp_core::home_dir();
+    let socket = home.join("gh.sock");
+    let result = match std::env::args().nth(1).as_deref() {
+        None => run(),
+        Some("route") => glp_core::route::enable(&socket),
+        Some("route-git") => route_git(&home),
+        Some("unroute") => glp_core::route::disable(&socket).and(glp_core::route::git_disable()).and(glp_core::route::local_disable()),
+        // Started by git when a push arrives.
+        Some("hook") => hook::run(),
+        _ => {
+            println!("{HELP}");
+            Ok(())
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("gh-proxyd: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn route_git(home: &std::path::Path) -> Result<(), String> {
+    let raw = std::fs::read(home.join("settings.json")).map_err(|_| "Start the daemon once first.")?;
+    let settings: glp_core::Settings = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    glp_core::route::git_enable(settings.port, &settings.git_key)
+}
+
+fn run() -> Result<(), String> {
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let result = rt.block_on(async {
+        // Taking the control port first makes a second daemon stop here,
+        // before it can touch the running one's socket.
+        let home = glp_core::home_dir();
+        std::fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
+        let control = control::bind().await?;
+        let state = Arc::new(State::open(home)?);
+        control::announce(&state, &control)?;
+        tokio::spawn(control::serve(state.clone(), control));
+        runs::clean_up(&state);
+        local::open(&state).await?;
+        tokio::spawn(local::keep_watching(state.clone()));
+        listen::socket(state.clone())?;
+        tokio::spawn(listen::tcp(state.clone()));
+        println!("gh-proxyd {} is running. Socket: {}", env!("CARGO_PKG_VERSION"), state.socket.display());
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = state.stop.notified() => {}
+        }
+        // Without this gh would keep dialing a socket nobody answers.
+        if let Err(e) = glp_core::route::disable(&state.socket) {
+            eprintln!("Could not restore gh's settings: {e}");
+        }
+        if let Err(e) = glp_core::route::git_disable() {
+            eprintln!("Could not restore git's settings: {e}");
+        }
+        let _ = std::fs::remove_file(&state.socket);
+        let _ = std::fs::remove_file(state.home.join("control.json"));
+        state.store.flush();
+        Ok(())
+    });
+    // Socket threads block on reads; do not wait for them.
+    rt.shutdown_background();
+    result
+}

@@ -1,0 +1,52 @@
+//! Saves a picture of every screen to the folder in GH_LOCAL_PROXY_SHOTS.
+
+use crate::app::{App, Tab};
+use eframe::egui::{self, ColorImage};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub struct Shots {
+    begun: Option<Instant>,
+    index: usize,
+    asked: bool,
+    picture: Arc<Mutex<Option<Arc<ColorImage>>>>,
+}
+
+const TABS: [Tab; 6] = [Tab::Repos, Tab::Local, Tab::Held, Tab::Setup, Tab::Guides, Tab::Traffic];
+
+pub fn step(app: &mut App, ctx: &egui::Context) {
+    let Some(dir) = std::env::var_os("GH_LOCAL_PROXY_SHOTS") else { return };
+    ctx.request_repaint_after(Duration::from_millis(50));
+    let picture = app.shots().picture.clone();
+    let taken = picture.lock().unwrap().take();
+    if let Some(image) = taken {
+        let name = format!("{:?}.png", TABS[app.shots().index]).to_lowercase();
+        save(&Path::new(&dir).join(name), &image);
+        let shots = app.shots();
+        (shots.index, shots.asked, shots.begun) = (shots.index + 1, false, None);
+    }
+    let Some(tab) = TABS.get(app.shots().index).copied() else {
+        return ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    };
+    app.tab = tab;
+    if tab == Tab::Traffic && app.traffic.selected.is_none() {
+        app.traffic.selected = app.model.items.values().rev().find(|e| e.operation.is_some()).map(|e| e.id);
+    }
+    let shots = app.shots();
+    let begun = *shots.begun.get_or_insert_with(Instant::now);
+    if !shots.asked && begun.elapsed() > Duration::from_millis(1500) {
+        shots.asked = true;
+        ctx.request_screenshot(move |image| *picture.lock().unwrap() = Some(image));
+    }
+}
+
+fn save(path: &Path, image: &ColorImage) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut encoder = png::Encoder::new(file, image.width() as u32, image.height() as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let raw: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
+    encoder.write_header().unwrap().write_image_data(&raw).unwrap();
+}

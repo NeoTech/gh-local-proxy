@@ -1,0 +1,1201 @@
+//! Runs the real daemon against a stand-in for GitHub, over the local socket.
+#![cfg(windows)]
+
+use glp_core::{Control, Exchange, Phase, Served, Settings, Snapshot};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Reply {
+    status: u16,
+    headers: String,
+    body: Vec<u8>,
+}
+
+fn read_message(r: &mut impl BufRead) -> Option<(String, String, Vec<u8>)> {
+    let mut first = String::new();
+    if r.read_line(&mut first).ok()? == 0 {
+        return None;
+    }
+    let (mut headers, mut len, mut chunked) = (String::new(), None, false);
+    loop {
+        let mut line = String::new();
+        r.read_line(&mut line).ok()?;
+        if line.trim().is_empty() {
+            break;
+        }
+        let low = line.to_ascii_lowercase();
+        if let Some(n) = low.strip_prefix("content-length:") {
+            len = n.trim().parse::<usize>().ok();
+        }
+        chunked |= low.starts_with("transfer-encoding: chunked");
+        headers += &low;
+    }
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            let mut size = String::new();
+            r.read_line(&mut size).ok()?;
+            let n = usize::from_str_radix(size.trim(), 16).ok()?;
+            let mut part = vec![0; n + 2];
+            r.read_exact(&mut part).ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&part[..n]);
+        }
+    } else {
+        body = vec![0; len.unwrap_or(0)];
+        r.read_exact(&mut body).ok()?;
+    }
+    Some((first.trim().to_owned(), headers, body))
+}
+
+type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+/// A stand-in GitHub. `answer` gets the request line, headers and call number.
+fn github(answer: impl Fn(&str, &str, usize) -> (u16, String, Vec<u8>) + Send + Sync + 'static) -> (String, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Seen::default();
+    let (answer, count, log) = (Arc::new(answer), Arc::new(AtomicUsize::new(0)), seen.clone());
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let (answer, count, log) = (answer.clone(), count.clone(), log.clone());
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                while let Some((first, headers, _)) = read_message(&mut r) {
+                    log.lock().unwrap().push((first.clone(), headers.clone()));
+                    let n = count.fetch_add(1, Ordering::SeqCst);
+                    let (status, extra, body) = answer(&first, &headers, n);
+                    let len = if status == 304 { String::new() } else { format!("content-length: {}\r\n", body.len()) };
+                    let head = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{len}{extra}\r\n");
+                    if w.write_all(head.as_bytes()).and_then(|_| w.write_all(&body)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+struct Daemon {
+    child: Child,
+    home: PathBuf,
+    control: Control,
+}
+
+impl Daemon {
+    fn start(name: &str, upstream: &str, change: impl FnOnce(&mut Settings)) -> Self {
+        // Socket paths have a length limit, so stay close to the root.
+        let home = std::env::temp_dir().join(format!("glp-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut settings = Settings { port: free(), ..Default::default() };
+        settings.throttle.write_gap_ms = 0;
+        change(&mut settings);
+        std::fs::write(home.join("settings.json"), serde_json::to_string(&settings).unwrap()).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_gh-proxyd"))
+            .env("GH_LOCAL_PROXY_HOME", &home)
+            .env("GH_LOCAL_PROXY_CONTROL_PORT", free().to_string())
+            .env("GH_LOCAL_PROXY_UPSTREAM", upstream)
+            // Never the developer's own gh settings.
+            .env("GH_CONFIG_DIR", home.join("gh"))
+            .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GH_LOCAL_PROXY_GIT_UPSTREAM", home.join("hub").to_string_lossy().replace('\\', "/"))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let begun = Instant::now();
+        while !home.join("gh.sock").exists() {
+            assert!(begun.elapsed() < Duration::from_secs(20), "the daemon did not start");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let control = serde_json::from_slice(&std::fs::read(home.join("control.json")).unwrap()).unwrap();
+        Self { child, home, control }
+    }
+
+    fn open(&self, request: &str, body: &str) -> uds_windows::UnixStream {
+        let mut s = uds_windows::UnixStream::connect(self.home.join("gh.sock")).unwrap();
+        let text = format!(
+            "{request} HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token sekrit\r\nUser-Agent: GitHub CLI 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(text.as_bytes()).unwrap();
+        s
+    }
+
+    fn send(&self, request: &str, body: &str) -> Reply {
+        let (first, headers, body) = read_message(&mut BufReader::new(self.open(request, body))).unwrap();
+        Reply { status: first.split(' ').nth(1).unwrap().parse().unwrap(), headers, body }
+    }
+
+    fn ask(&self, request: &str, body: &str) -> (u16, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", self.control.port)).unwrap();
+        let (token, len) = (&self.control.token, body.len());
+        write!(s, "{request} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}").unwrap();
+        let (first, _, body) = read_message(&mut BufReader::new(s)).unwrap();
+        (first.split(' ').nth(1).unwrap().parse().unwrap(), String::from_utf8(body).unwrap())
+    }
+
+    fn state(&self) -> Snapshot {
+        serde_json::from_str(&self.ask("GET /state/0", "").1).unwrap()
+    }
+
+    fn wait_for(&self, what: impl Fn(&Exchange) -> bool) -> Exchange {
+        let begun = Instant::now();
+        loop {
+            if let Some(e) = self.state().changed.into_iter().rev().find(|e| what(e)) {
+                return e;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(10), "it never happened: {:?}", self.state().changed);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn quota(remaining: u32, reset_in: u64) -> String {
+    let reset = glp_core::now() as u64 + reset_in;
+    format!("x-ratelimit-limit: 5000\r\nx-ratelimit-remaining: {remaining}\r\nx-ratelimit-reset: {reset}\r\nx-ratelimit-resource: core\r\n")
+}
+
+#[test]
+fn passes_on_and_hides_the_token() {
+    let (url, seen) = github(|_, _, _| (200, quota(4000, 900), b"{\"token\":\"abc\",\"ok\":1}".to_vec()));
+    let d = Daemon::start("pass", &url, |_| {});
+    let r = d.send("GET /repos/o/r/pulls?state=open", "");
+    assert_eq!((r.status, &r.body[..]), (200, &b"{\"token\":\"abc\",\"ok\":1}"[..]));
+    assert!(r.headers.contains("x-ratelimit-remaining: 4000"));
+    assert!(seen.lock().unwrap()[0].1.contains("authorization: token sekrit"));
+    let e = d.wait_for(|e| e.phase == Phase::Done);
+    assert_eq!((e.repo.as_deref(), e.client.as_str(), e.write), (Some("o/r"), "gh", false));
+    let detail = d.ask(&format!("GET /detail/{}", e.id), "").1;
+    assert!(!detail.contains("sekrit") && !detail.contains("abc") && detail.contains("ok"));
+    let q = &d.state().quotas[0];
+    assert_eq!((q.remaining, q.limit), (4000, 5000));
+}
+
+#[test]
+fn repeats_are_revalidated() {
+    let (url, _) = github(|_, headers, _| match headers.contains("if-none-match: \"v1\"") {
+        true => (304, format!("etag: \"v1\"\r\n{}", quota(4999, 900)), vec![]),
+        false => (200, "etag: \"v1\"\r\n".into(), b"{\"a\":1}".to_vec()),
+    });
+    let d = Daemon::start("etag", &url, |_| {});
+    for _ in 0..2 {
+        let r = d.send("GET /repos/o/r", "");
+        assert_eq!((r.status, &r.body[..]), (200, &b"{\"a\":1}"[..]));
+    }
+    d.wait_for(|e| e.served == Served::Revalidated && e.status == Some(200));
+}
+
+#[test]
+fn memory_is_dropped_after_a_write() {
+    let (url, seen) = github(|_, _, n| (200, String::new(), format!("{{\"n\":{n}}}").into_bytes()));
+    let d = Daemon::start("memory", &url, |s| s.reuse_secs = 60);
+    let query = r#"{"query":"query A{x}"}"#;
+    assert_eq!(d.send("POST /graphql", query).body, b"{\"n\":0}");
+    assert_eq!(d.send("POST /graphql", query).body, b"{\"n\":0}");
+    assert_eq!(d.send("POST /graphql", r#"{"query":"query B{x}"}"#).body, b"{\"n\":1}");
+    d.send("POST /repos/o/r/issues", "{}");
+    assert_eq!(d.send("POST /graphql", query).body, b"{\"n\":3}");
+    assert_eq!(seen.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn waits_when_github_says_so_and_tries_again() {
+    let (url, seen) = github(|_, _, n| match n {
+        0 => (403, "retry-after: 2\r\n".into(), b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec()),
+        _ => (200, String::new(), b"{}".to_vec()),
+    });
+    let d = Daemon::start("retry", &url, |_| {});
+    let begun = Instant::now();
+    assert_eq!(d.send("GET /user", "").status, 200);
+    assert!(begun.elapsed() >= Duration::from_millis(1900), "{:?}", begun.elapsed());
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(d.state().stats.limit_hits, 1);
+}
+
+#[test]
+fn used_up_quota_answers_429_without_asking_github() {
+    let (url, seen) = github(|_, _, _| (200, quota(0, 900), b"{}".to_vec()));
+    let d = Daemon::start("empty", &url, |s| s.throttle.max_wait_secs = 2);
+    d.send("GET /user", "");
+    let r = d.send("GET /user/repos", "");
+    assert_eq!(r.status, 429);
+    assert!(r.headers.contains("retry-after: "), "{}", r.headers);
+    assert!(String::from_utf8_lossy(&r.body).contains("quota is used up"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_burst_is_limited_and_all_of_it_arrives() {
+    static NOW: AtomicUsize = AtomicUsize::new(0);
+    static MOST: AtomicUsize = AtomicUsize::new(0);
+    let (url, _) = github(|_, _, _| {
+        MOST.fetch_max(NOW.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(50));
+        NOW.fetch_sub(1, Ordering::SeqCst);
+        (200, quota(4000, 900), b"{}".to_vec())
+    });
+    let d = Daemon::start("burst", &url, |s| s.throttle.max_concurrent = 4);
+    std::thread::scope(|s| {
+        for i in 0..40 {
+            let d = &d;
+            s.spawn(move || assert_eq!(d.send(&format!("GET /repos/o/r/issues/{i}"), "").status, 200));
+        }
+    });
+    let most = MOST.load(Ordering::SeqCst);
+    assert!((2..=4).contains(&most), "{most} at once");
+}
+
+#[test]
+fn writes_wait_for_approval() {
+    let (url, seen) = github(|_, _, _| (201, String::new(), b"{\"id\":7}".to_vec()));
+    let d = Daemon::start("hold", &url, |s| s.hold_writes = true);
+    assert_eq!(d.send("GET /user", "").status, 201);
+    std::thread::scope(|s| {
+        let mutation = r#"{"query":"mutation PullRequestCreate{x}"}"#;
+        let yes = s.spawn(|| d.send("POST /graphql", mutation));
+        let e = d.wait_for(|e| e.phase == Phase::Held);
+        assert_eq!(e.operation.as_deref(), Some("PullRequestCreate"));
+        assert_eq!(seen.lock().unwrap().len(), 1, "it reached GitHub before approval");
+        assert_eq!(d.ask(&format!("POST /approve/{}", e.id), "").0, 200);
+        assert_eq!(yes.join().unwrap().body, b"{\"id\":7}");
+
+        let no = s.spawn(|| d.send("DELETE /repos/o/r", ""));
+        let e = d.wait_for(|e| e.phase == Phase::Held);
+        assert_eq!(d.ask(&format!("POST /reject/{}", e.id), "").0, 200);
+        assert_eq!(no.join().unwrap().status, 403);
+        assert_eq!(d.ask(&format!("POST /approve/{}", e.id), "").0, 409);
+    });
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    // Ctrl+C in the terminal must not leave a change that can still be approved.
+    let gone = d.open("DELETE /repos/o/gone", "");
+    let e = d.wait_for(|e| e.phase == Phase::Held);
+    drop(gone);
+    d.wait_for(|x| x.id == e.id && x.phase == Phase::Abandoned);
+    assert_eq!(d.ask(&format!("POST /approve/{}", e.id), "").0, 409);
+}
+
+#[test]
+fn large_bodies_pass_both_ways() {
+    let big = "x".repeat(12 << 20);
+    let (url, _) = github(|_, headers, _| {
+        assert!(headers.contains("content-length: 12582912") || headers.contains("chunked"), "{headers}");
+        (200, String::new(), vec![b'y'; 12 << 20])
+    });
+    let d = Daemon::start("large", &url, |_| {});
+    assert_eq!(d.send("POST /repos/o/r/releases/1/assets", &big).body.len(), 12 << 20);
+    d.wait_for(|e| e.phase == Phase::Done && e.bytes_down == 12 << 20);
+}
+
+#[test]
+fn a_redirect_is_finished() {
+    let (url, _) = github(|_, _, _| (302, "location: https://x.githubusercontent.com/a?sig=1\r\n".into(), vec![]));
+    let d = Daemon::start("redirect", &url, |_| {});
+    let r = d.send("GET /repos/o/r/zipball", "");
+    assert!(r.status == 302 && r.headers.contains("sig=1"));
+    d.wait_for(|e| e.phase == Phase::Done && e.status == Some(302));
+}
+
+#[test]
+fn the_log_survives_a_restart_and_control_needs_the_token() {
+    let (url, _) = github(|_, _, _| (200, String::new(), b"{}".to_vec()));
+    let mut d = Daemon::start("restart", &url, |_| {});
+    d.send("GET /repos/o/r", "");
+    d.wait_for(|e| e.phase == Phase::Done);
+    let mut wrong = TcpStream::connect(("127.0.0.1", d.control.port)).unwrap();
+    write!(wrong, "GET /state/0 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    assert!(read_message(&mut BufReader::new(wrong)).unwrap().0.contains("401"));
+
+    assert_eq!(d.ask("POST /stop", "").0, 200);
+    d.child.wait().unwrap();
+    assert!(!d.home.join("gh.sock").exists() && !d.home.join("control.json").exists());
+    let db = std::fs::read(d.home.join("log.sqlite")).unwrap();
+    assert!(!db.windows(6).any(|w| w == b"sekrit"));
+    let again = Daemon::start("restart", &url, |_| {});
+    let s = again.state();
+    assert_eq!((s.changed.len(), s.repos[0].name.as_str()), (1, "o/r"));
+}
+
+/// A clone of `o/r`, with git's settings redirecting pushes to the daemon.
+struct Work<'a>(&'a Daemon);
+
+impl<'a> Work<'a> {
+    fn new(d: &'a Daemon) -> Self {
+        let w = Self(d);
+        let base = "[user]\nname=t\nemail=t@example.com\n[init]\ndefaultBranch=main\n[core]\nautocrlf=false\n";
+        std::fs::write(d.home.join("gitconfig"), base).unwrap();
+        w.proxyd("route-git");
+        w.at("", &["init", "-q", "--bare", "hub/o/r.git"]);
+        w.at("", &["init", "-q", "work"]);
+        w.git(&["remote", "add", "origin", "git@github.com:o/r.git"]);
+        w.commit("one");
+        // The first commit is there already, as in a normal clone.
+        w.git(&["push", "-q", "../hub/o/r.git", "main"]);
+        w
+    }
+
+    fn proxyd(&self, what: &str) {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_gh-proxyd"));
+        c.arg(what).env("GH_LOCAL_PROXY_HOME", &self.0.home).env("GH_CONFIG_DIR", self.0.home.join("gh"));
+        assert!(c.env("GIT_CONFIG_GLOBAL", self.0.home.join("gitconfig")).status().unwrap().success());
+    }
+
+    fn command(&self, dir: &str, args: &[&str]) -> Command {
+        let mut c = Command::new("git");
+        c.args(args)
+            .current_dir(self.0.home.join(dir))
+            .env("GIT_CONFIG_GLOBAL", self.0.home.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    fn at(&self, dir: &str, args: &[&str]) -> String {
+        let out = self.command(dir, args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        self.at("work", args)
+    }
+
+    fn commit(&self, text: &str) -> String {
+        std::fs::write(self.0.home.join("work/file.txt"), format!("{text}\n")).unwrap();
+        self.git(&["add", "."]);
+        self.git(&["commit", "-qm", text]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    fn hub(&self, name: &str) -> Option<String> {
+        let out = self.command("hub/o/r.git", &["rev-parse", "-q", "--verify", name]).output().unwrap();
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    fn push(&self, args: &[&str]) -> Child {
+        self.command("work", &[&["push"], args].concat()).spawn().unwrap()
+    }
+
+    fn finish(&self, push: Child) -> (bool, String) {
+        let out = push.wait_with_output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    fn held(&self) -> Exchange {
+        self.0.wait_for(|e| e.phase == Phase::Held)
+    }
+}
+
+#[test]
+fn a_push_waits_and_then_reaches_github() {
+    let d = Daemon::start("push", "http://127.0.0.1:1", |_| {});
+    let w = Work::new(&d);
+    let (first, second) = (w.hub("main").unwrap(), w.commit("two"));
+    let push = w.push(&["origin", "main"]);
+    let e = w.held();
+    assert_eq!((e.operation.as_deref(), e.repo.as_deref(), e.write), (Some("push main"), Some("o/r"), true));
+    assert_eq!(w.hub("main").unwrap(), first);
+    let shown = d.ask(&format!("GET /detail/{}", e.id), "").1;
+    assert!(shown.contains("two") && shown.contains("+two") && shown.contains("-one"), "{shown}");
+    assert_eq!(d.ask(&format!("POST /approve/{}", e.id), "").0, 200);
+    let (ok, said) = w.finish(push);
+    assert!(ok, "{said}");
+    assert_eq!(w.hub("main").unwrap(), second);
+    assert_eq!(d.wait_for(|x| x.id == e.id).phase, Phase::Done);
+}
+
+#[test]
+fn rejected_and_abandoned_pushes_never_arrive() {
+    let d = Daemon::start("pushno", "http://127.0.0.1:1", |_| {});
+    let w = Work::new(&d);
+    let first = w.hub("main").unwrap();
+    w.commit("two");
+    let push = w.push(&["origin", "main"]);
+    let id = w.held().id;
+    d.ask(&format!("POST /reject/{id}"), "");
+    let (ok, said) = w.finish(push);
+    assert!(!ok && said.contains("rejected in the app"), "{said}");
+
+    let mut push = w.push(&["origin", "main"]);
+    let id = d.wait_for(|e| e.phase == Phase::Held && e.id != id).id;
+    // Ends the helper that holds the connection too, as Ctrl+C does.
+    let pid = push.id().to_string();
+    Command::new("taskkill").args(["/T", "/F", "/PID", &pid]).stdout(Stdio::null()).status().unwrap();
+    let _ = push.wait();
+    assert_eq!(d.wait_for(|e| e.id == id && e.phase != Phase::Held).phase, Phase::Abandoned);
+    assert_ne!(d.ask(&format!("POST /approve/{id}"), "").0, 200);
+    assert_eq!(w.hub("main").unwrap(), first);
+}
+
+#[test]
+fn force_new_and_deleted_branches_are_named() {
+    let d = Daemon::start("pushkind", "http://127.0.0.1:1", |s| s.hold_pushes = false);
+    let w = Work::new(&d);
+    let named = |args: &[&str], name: &str| {
+        let (ok, said) = w.finish(w.push(args));
+        assert!(ok, "{said}");
+        d.wait_for(|e| e.operation.as_deref() == Some(name) && e.phase == Phase::Done);
+    };
+    named(&["origin", "main:feature"], "push new feature");
+    w.git(&["commit", "-q", "--amend", "-m", "other"]);
+    named(&["--force", "origin", "main"], "force push main");
+    assert_eq!(w.hub("main").unwrap(), w.git(&["rev-parse", "HEAD"]));
+    named(&["origin", ":feature"], "delete feature");
+    assert_eq!(w.hub("feature"), None);
+    w.git(&["tag", "v1"]);
+    named(&["origin", "v1"], "push new tags/v1");
+}
+
+#[test]
+fn a_push_github_moved_past_is_refused() {
+    let d = Daemon::start("pushold", "http://127.0.0.1:1", |_| {});
+    let w = Work::new(&d);
+    w.commit("two");
+    let push = w.push(&["origin", "main"]);
+    let id = w.held().id;
+    // Someone else pushes while this one waits.
+    w.at("", &["clone", "-q", "hub/o/r.git", "other"]);
+    std::fs::write(d.home.join("other/new.txt"), "x").unwrap();
+    w.at("other", &["add", "."]);
+    w.at("other", &["commit", "-qm", "theirs"]);
+    w.at("other", &["push", "-q", "../hub/o/r.git", "HEAD:main"]);
+    let theirs = w.hub("main");
+    d.ask(&format!("POST /approve/{id}"), "");
+    let (ok, said) = w.finish(push);
+    assert!(!ok && said.contains("GitHub did not take the push"), "{said}");
+    assert_eq!(w.hub("main"), theirs);
+}
+
+#[test]
+fn a_large_push_and_a_wrong_key() {
+    let d = Daemon::start("pushbig", "http://127.0.0.1:1", |s| s.hold_pushes = false);
+    let w = Work::new(&d);
+    // Does not compress, and is over git's 1 MB limit for sending in one piece.
+    let mut x = 1u64;
+    let noise: Vec<u8> = (0..3 << 20).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+    std::fs::write(d.home.join("work/noise.bin"), noise).unwrap();
+    let head = w.commit("big");
+    let (ok, said) = w.finish(w.push(&["origin", "main"]));
+    assert!(ok, "{said}");
+    assert_eq!(w.hub("main").unwrap(), head);
+
+    let file = d.home.join("gitconfig");
+    let text = std::fs::read_to_string(&file).unwrap().replace("X-Proxy-Key: ", "X-Proxy-Key: x");
+    std::fs::write(&file, text).unwrap();
+    w.commit("three");
+    assert!(!w.finish(w.push(&["origin", "main"])).0);
+    assert_eq!(w.hub("main").unwrap(), head);
+}
+
+#[test]
+fn redirect_covers_every_address_and_is_undone() {
+    let d = Daemon::start("pushroute", "http://127.0.0.1:1", |_| {});
+    let w = Work::new(&d);
+    let file = d.home.join("gitconfig");
+    let port = d.state().settings.port;
+    // Twice must not double anything.
+    w.proxyd("route-git");
+    for (address, way) in [("git@github.com:o/r.git", "ssh"), ("ssh://git@github.com/o/r.git", "ssh"), ("https://github.com/o/r.git", "https")] {
+        w.git(&["remote", "set-url", "origin", address]);
+        assert_eq!(w.git(&["remote", "get-url", "--push", "--all", "origin"]), format!("http://127.0.0.1:{port}/git/{way}/o/r.git"));
+        assert_eq!(w.git(&["remote", "get-url", "origin"]), address);
+    }
+    w.git(&["remote", "set-url", "origin", "https://example.com/o/r.git"]);
+    assert_eq!(w.git(&["remote", "get-url", "--push", "origin"]), "https://example.com/o/r.git");
+    w.proxyd("unroute");
+    let left = std::fs::read_to_string(file).unwrap();
+    assert!(!left.contains("127.0.0.1") && left.contains("t@example.com"), "{left}");
+}
+
+#[test]
+fn local_repositories_work_without_github() {
+    let d = Daemon::start("local", "http://127.0.0.1:1", |_| {});
+    let w = Work::new(&d);
+    assert_eq!(d.ask("POST /local/Notes", "").0, 200);
+    assert_eq!(d.ask("POST /local/notes", "").0, 400);
+    assert_eq!(d.ask("POST /local/..", "").0, 400);
+    assert_eq!(d.state().local[0].branch, None);
+
+    // Pushing does not wait, although pushes to GitHub do.
+    w.git(&["remote", "add", "pc", "https://github.com/local.pc/Notes.git"]);
+    let mut x = 1u64;
+    let noise: Vec<u8> = (0..2 << 20).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+    std::fs::write(d.home.join("work/noise.bin"), noise).unwrap();
+    let head = w.commit("big");
+    w.git(&["push", "-q", "pc", "main:trunk"]);
+    d.wait_for(|e| e.repo.as_deref() == Some("local.pc/Notes") && e.phase == Phase::Done);
+    let r = &d.state().local[0];
+    assert_eq!((r.name.as_str(), r.branch.as_deref(), r.subject.as_str()), ("Notes", Some("trunk"), "big"));
+
+    // Every way to write the address, and any case.
+    w.at("", &["clone", "-q", "git@github.com:local.pc/notes.git", "second"]);
+    assert_eq!(w.at("second", &["rev-parse", "HEAD"]), head);
+    w.at("", &["clone", "-q", "--depth=1", "--filter=blob:none", "ssh://git@github.com/local.pc/notes", "third"]);
+    std::fs::write(d.home.join("second/new.txt"), "x").unwrap();
+    w.at("second", &["add", "."]);
+    w.at("second", &["commit", "-qm", "theirs"]);
+    w.at("second", &["push", "-q"]);
+    w.git(&["fetch", "-q", "pc"]);
+    assert_eq!(w.git(&["rev-parse", "pc/trunk"]), w.at("second", &["rev-parse", "HEAD"]));
+    // The older push is refused, and the default branch stays.
+    w.commit("mine");
+    assert!(!w.finish(w.push(&["pc", "main:trunk"])).0);
+    assert!(!w.finish(w.push(&["pc", ":trunk"])).0);
+
+    // Still held for GitHub.
+    let push = w.push(&["origin", "main"]);
+    let id = w.held().id;
+    d.ask(&format!("POST /reject/{id}"), "");
+    assert!(!w.finish(push).0);
+
+    let out = w.command("", &["ls-remote", "https://github.com/local.pc/other"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Create it in GH Local Proxy"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn many_branches_fetch_and_a_new_port_is_followed() {
+    let d = Daemon::start("localport", "http://127.0.0.1:1", |_| {});
+    let w = Work::new(&d);
+    d.ask("POST /local/n", "");
+    w.git(&["remote", "add", "pc", "https://github.com/local.pc/n"]);
+    // Enough commits on both sides that git compresses what it asks.
+    for i in 0..25 {
+        w.git(&["commit", "-q", "--allow-empty", "-m", &format!("c{i}")]);
+    }
+    w.git(&["push", "-q", "pc", "main"]);
+    w.at("", &["clone", "-q", "https://github.com/local.pc/n", "second"]);
+    for i in 0..25 {
+        w.at("second", &["commit", "-q", "--allow-empty", "-m", &format!("s{i}")]);
+    }
+    w.commit("more");
+    w.git(&["push", "-q", "pc", "main"]);
+    let mut settings = d.state().settings;
+    settings.port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert_eq!(d.ask("POST /settings", &serde_json::to_string(&settings).unwrap()).0, 200);
+    std::thread::sleep(Duration::from_millis(200));
+    w.at("second", &["fetch", "-q"]);
+    assert_eq!(w.at("second", &["rev-parse", "origin/main"]), w.git(&["rev-parse", "HEAD"]));
+    w.proxyd("unroute");
+    assert!(!std::fs::read_to_string(d.home.join("gitconfig")).unwrap().contains("local.pc"));
+}
+
+/// Real gh and git in an isolated setup, with a GitHub that must not be asked.
+struct Gh<'a>(Work<'a>, Seen);
+
+impl<'a> Gh<'a> {
+    fn new(d: &'a Daemon, seen: Seen) -> Self {
+        let w = Work::new(d);
+        w.proxyd("route");
+        w.git(&["remote", "remove", "origin"]);
+        Self(w, seen)
+    }
+
+    fn try_gh(&self, args: &[&str]) -> (bool, String) {
+        let home = &self.0.0.home;
+        let mut c = Command::new("gh");
+        c.args(args).current_dir(home.join("work")).stdin(Stdio::null());
+        c.env("GH_CONFIG_DIR", home.join("gh")).env("GIT_CONFIG_GLOBAL", home.join("gitconfig")).env("GIT_CONFIG_NOSYSTEM", "1");
+        c.env("GH_TOKEN", "not-a-real-token").env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env_remove("GH_REPO");
+        let out = c.output().expect("these tests need gh");
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim().to_owned())
+    }
+
+    fn gh(&self, args: &[&str]) -> String {
+        let (ok, said) = self.try_gh(args);
+        assert!(ok, "gh {args:?}: {said}");
+        said
+    }
+
+    fn branch(&self, name: &str, file: &str, text: &str) {
+        let w = &self.0;
+        w.git(&["checkout", "-q", "-b", name, "origin/main"]);
+        std::fs::write(w.0.home.join("work").join(file), text).unwrap();
+        w.git(&["add", "."]);
+        w.git(&["commit", "-qm", &format!("Work on {name}")]);
+        w.git(&["push", "-q", "-u", "origin", name]);
+    }
+}
+
+impl Drop for Gh<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert!(self.1.lock().unwrap().is_empty(), "GitHub was asked: {:?}", self.1.lock().unwrap());
+        }
+    }
+}
+
+#[test]
+fn gh_issues_for_a_local_repository() {
+    let (url, seen) = github(|_, _, _| (500, String::new(), b"{}".to_vec()));
+    // Held changes are for GitHub only.
+    let d = Daemon::start("ghissue", &url, |s| s.hold_writes = true);
+    let g = Gh::new(&d, seen);
+    g.gh(&["repo", "create", "local.pc/Demo", "--private", "-d", "A test", "--source", ".", "--push"]);
+    assert_eq!(g.gh(&["repo", "view", "--json", "nameWithOwner,description", "--jq", ".nameWithOwner+.description"]), "local.pc/DemoA test");
+    assert!(g.gh(&["issue", "create", "-t", "Crash", "-b", "It broke", "-l", "bug", "-a", "@me"]).ends_with("/local.pc/Demo/issues/1"));
+    g.gh(&["issue", "create", "-t", "Other", "-b", ""]);
+    g.gh(&["issue", "comment", "1", "-b", "Looking"]);
+    g.gh(&["issue", "edit", "1", "--title", "Crash at start", "--add-label", "help wanted", "--remove-label", "bug"]);
+    let view = g.gh(&["issue", "view", "1", "--json", "title,labels,comments,assignees", "--jq", "[.title,.labels[].name,.comments[].body,(.assignees|length)]|@csv"]);
+    assert_eq!(view, r#""Crash at start","help wanted","Looking",1"#);
+    g.gh(&["issue", "close", "2", "-r", "not planned"]);
+    assert_eq!(g.gh(&["issue", "list", "--json", "number", "--jq", ".[].number"]), "1");
+    assert_eq!(g.gh(&["issue", "list", "-s", "closed", "--search", "other", "--json", "stateReason", "--jq", ".[].stateReason"]), "NOT_PLANNED");
+    assert_eq!(g.gh(&["api", "repos/{owner}/{repo}/issues?per_page=1&state=all", "--paginate", "--jq", ".[].title"]), "Other\nCrash at start");
+    assert!(g.try_gh(&["issue", "view", "9"]).1.contains("number of 9"));
+    assert!(!g.try_gh(&["issue", "create", "-t", "x", "-b", "", "-l", "nope"]).0);
+    let e = d.wait_for(|e| e.operation.as_deref() == Some("IssueCreate"));
+    assert_eq!((e.served, e.repo.as_deref(), e.phase), (Served::Local, Some("local.pc/Demo"), Phase::Done));
+    assert_eq!(d.state().local[0].items.len(), 2);
+}
+
+#[test]
+fn gh_pull_requests_for_a_local_repository() {
+    let (url, seen) = github(|_, _, _| (500, String::new(), b"{}".to_vec()));
+    let d = Daemon::start("ghpull", &url, |_| {});
+    let g = Gh::new(&d, seen);
+    let w = &g.0;
+    g.gh(&["repo", "create", "local.pc/demo", "--private", "--source", ".", "--push"]);
+    g.gh(&["issue", "create", "-t", "Bug", "-b", ""]);
+    let state = |n: &str| g.gh(&["pr", "view", n, "--json", "state,commits,files", "--jq", "[.state,(.commits|length),(.files|length)]|@csv"]);
+
+    g.branch("one", "file.txt", "better\n");
+    g.gh(&["pr", "create", "-t", "Better", "-b", "Fixes #1", "--base", "main"]);
+    assert!(!g.try_gh(&["pr", "create", "-t", "Again", "-b", "", "--base", "main"]).0);
+    assert!(g.gh(&["pr", "diff", "2"]).contains("+better"));
+    g.gh(&["pr", "review", "2", "--approve"]);
+    std::fs::write(d.home.join("work/more.txt"), "x").unwrap();
+    w.git(&["add", "."]);
+    w.git(&["commit", "-qm", "more"]);
+    w.git(&["push", "-q"]);
+    assert_eq!(state("2"), r#""OPEN",2,2"#);
+    g.gh(&["pr", "merge", "2", "--squash", "--delete-branch"]);
+    assert_eq!(state("2"), r#""MERGED",2,2"#);
+    assert_eq!(w.git(&["log", "-1", "--format=%s", "origin/main"]), "Better (#2)");
+    assert_eq!(w.git(&["ls-remote", "--heads", "origin", "one"]), "");
+    assert_eq!(g.gh(&["issue", "view", "1", "--json", "state", "--jq", ".state"]), "CLOSED");
+
+    // Conflicts, also when asked directly.
+    g.branch("two", "file.txt", "mine\n");
+    g.gh(&["pr", "create", "-f", "--base", "main"]);
+    g.branch("three", "file.txt", "theirs\n");
+    g.gh(&["pr", "create", "-f", "--base", "main", "--draft"]);
+    assert!(!g.try_gh(&["pr", "merge", "4", "--merge"]).0);
+    g.gh(&["pr", "ready", "4"]);
+    g.gh(&["pr", "merge", "4", "--merge"]);
+    assert_eq!(g.gh(&["pr", "view", "3", "--json", "mergeable", "--jq", ".mergeable"]), "CONFLICTING");
+    let before = w.git(&["ls-remote", "origin", "main"]);
+    assert!(g.try_gh(&["api", "-X", "PUT", "repos/local.pc/demo/pulls/3/merge"]).1.contains("conflicts"));
+    assert_eq!(w.git(&["ls-remote", "origin", "main"]), before);
+    // Without its branch a pull request closes, and can still be read.
+    w.git(&["push", "-q", "origin", ":two"]);
+    assert_eq!(state("3"), r#""CLOSED",1,1"#);
+
+    // Rebase keeps authors. A merge by hand is noticed.
+    w.git(&["fetch", "-q"]);
+    g.branch("four", "four.txt", "4");
+    w.git(&["commit", "-q", "--amend", "--author", "Bob <bob@example.com>", "-m", "Bob's work"]);
+    w.git(&["push", "-q", "-f"]);
+    g.gh(&["pr", "create", "-f", "--base", "main"]);
+    g.gh(&["pr", "merge", "5", "--rebase"]);
+    w.git(&["fetch", "-q"]);
+    assert_eq!(w.git(&["log", "-1", "--format=%an %s", "origin/main"]), "Bob Bob's work");
+    g.branch("five", "five.txt", "5");
+    g.gh(&["pr", "create", "-f", "--base", "main"]);
+    w.git(&["push", "-q", "origin", "five:main"]);
+    assert_eq!(state("6"), r#""MERGED",1,1"#);
+    w.at("", &["clone", "-q", "https://github.com/local.pc/demo", "fresh"]);
+}
+
+#[test]
+fn local_repositories_are_not_deleted_or_created_on_github_by_mistake() {
+    let (url, seen) = github(|_, _, _| (500, String::new(), b"{}".to_vec()));
+    let d = Daemon::start("ghno", &url, |_| {});
+    let g = Gh::new(&d, seen);
+    assert!(g.try_gh(&["repo", "create", "local.pc/a", "--private", "--add-readme"]).1.contains("start empty"));
+    g.gh(&["repo", "create", "local.pc/a", "--private"]);
+    assert!(!g.try_gh(&["repo", "create", "local.pc/a", "--private"]).0);
+    assert!(!g.try_gh(&["repo", "delete", "local.pc/a", "--yes"]).0);
+    assert!(d.home.join("repos/a.git/HEAD").exists());
+    assert!(!g.try_gh(&["release", "create", "v1", "-n", "x", "-R", "local.pc/a"]).0);
+    assert_eq!(d.send("GET /repos/local.pc/nope/issues", "").status, 404);
+}
+
+#[test]
+fn issues_survive_a_restart_and_general_questions_go_to_github() {
+    let (url, seen) = github(|_, _, _| (200, String::new(), br#"{"data":{"viewer":{"login":"real"}}}"#.to_vec()));
+    let mut d = Daemon::start("ghkeep", &url, |_| {});
+    d.ask("POST /local/n", "");
+    assert_eq!(d.send("POST /repos/local.pc/n/issues", r#"{"title":"Keep me"}"#).status, 201);
+    // Asked by a program that has nothing to do with local repositories.
+    let r = d.send("POST /graphql", r#"{"query":"query UserCurrent{viewer{login}}"}"#);
+    assert!(String::from_utf8_lossy(&r.body).contains("real"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    std::fs::remove_file(d.home.join("gh.sock")).unwrap();
+    let port = d.control.port.to_string();
+    // This time without a GitHub to reach.
+    d.child = Command::new(env!("CARGO_BIN_EXE_gh-proxyd"))
+        .env("GH_LOCAL_PROXY_HOME", &d.home)
+        .env("GH_LOCAL_PROXY_CONTROL_PORT", port)
+        .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
+        .env("GH_CONFIG_DIR", d.home.join("gh"))
+        .env("GIT_CONFIG_GLOBAL", d.home.join("gitconfig"))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while !d.home.join("gh.sock").exists() {
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let r = d.send("GET /repos/local.pc/n/issues/1", "");
+    assert!(String::from_utf8_lossy(&r.body).contains("Keep me"));
+    let r = d.send("POST /graphql", r#"{"query":"query UserCurrent{viewer{login}}"}"#);
+    assert_eq!(r.status, 200);
+}
+
+impl Gh<'_> {
+    /// A repository with one workflow file, pushed.
+    fn with_flow(&self, on: bool, flow: &str) {
+        self.gh(&["repo", "create", "local.pc/w", "--private"]);
+        if on {
+            self.0.0.ask("POST /local/w/workflows/on", "");
+        }
+        let work = self.0.0.home.join("work");
+        std::fs::create_dir_all(work.join(".github/workflows")).unwrap();
+        std::fs::write(work.join(".github/workflows/w.yml"), flow).unwrap();
+        self.0.git(&["remote", "add", "origin", "https://github.com/local.pc/w.git"]);
+        self.push("Start");
+    }
+
+    fn push(&self, title: &str) {
+        self.0.git(&["add", "."]);
+        self.0.git(&["commit", "-q", "--allow-empty", "-m", title]);
+        self.0.git(&["push", "-q", "-u", "origin", "HEAD"]);
+    }
+
+    fn runs(&self) -> Vec<glp_core::LocalRun> {
+        self.0.0.state().local[0].runs.clone()
+    }
+
+    /// Waits for the newest run to end. Returns its id and conclusion.
+    fn ended(&self) -> (String, String) {
+        let begun = Instant::now();
+        loop {
+            let r = self.runs().into_iter().next().expect("nothing runs");
+            if r.status == "completed" {
+                return (r.id.to_string(), r.conclusion);
+            }
+            assert!(begun.elapsed() < Duration::from_secs(40), "still going: {r:?}");
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+}
+
+fn quiet_github() -> (String, Seen) {
+    github(|_, _, _| (500, String::new(), b"{}".to_vec()))
+}
+
+#[test]
+fn workflows_run_only_when_turned_on() {
+    let (url, seen) = quiet_github();
+    let d = Daemon::start("flowoff", &url, |_| {});
+    let g = Gh::new(&d, seen);
+    g.with_flow(false, "on: [push, workflow_dispatch]\njobs: {a: {runs-on: x, steps: [{run: 'echo ran > \"$RUNNER_TEMP/../../../ran\"'}]}}");
+    assert!(g.runs().is_empty());
+    assert_eq!((d.state().local[0].workflows, d.state().local[0].run_workflows), (1, false));
+    let (ok, said) = g.try_gh(&["workflow", "run", "w.yml"]);
+    assert!(!ok && said.contains("Workflows are off"), "{said}");
+    assert!(!d.home.join("ran").exists());
+    d.ask("POST /local/w/workflows/on", "");
+    // Turning it on does not run what was pushed before.
+    assert!(g.runs().is_empty());
+    g.push("Now");
+    assert_eq!(g.ended().1, "success");
+    assert!(d.home.join("ran").exists());
+}
+
+#[test]
+fn failing_workflows_can_be_read_and_run_again() {
+    let (url, seen) = quiet_github();
+    let d = Daemon::start("flowfail", &url, |_| {});
+    let g = Gh::new(&d, seen);
+    g.with_flow(
+        true,
+        r#"
+name: CI
+on: push
+jobs:
+  good:
+    runs-on: ubuntu-latest
+    outputs: { word: "${{ steps.s.outputs.word }}" }
+    steps:
+      - id: s
+        run: |
+          echo "word=kept" >> "$GITHUB_OUTPUT"
+          echo "::add-mask::hush"
+          echo "a hush b [$GH_TOKEN] [${{ secrets.NOPE }}]"
+  bad:
+    needs: good
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "::error file=a.txt,line=3::Broken here"; test "$GITHUB_RUN_ATTEMPT" = 2
+      - run: echo never
+      - if: failure()
+        run: echo "tidy ${{ needs.good.outputs.word }}"
+  last:
+    needs: bad
+    runs-on: ubuntu-latest
+    steps: [{ run: echo last }]
+"#,
+    );
+    let (id, how) = g.ended();
+    assert_eq!(how, "failure");
+    let jobs = |jq: &str| g.gh(&["run", "view", &id, "--json", "jobs", "--jq", jq]);
+    assert_eq!(jobs("[.jobs[].conclusion]|join(\",\")"), "success,failure,skipped");
+    assert_eq!(jobs("[.jobs[1].steps[].conclusion]|join(\",\")"), "success,failure,skipped,success,success");
+    let log = g.gh(&["run", "view", &id, "--log"]);
+    assert!(log.contains("a *** b [gh-local-proxy-run] []") && log.contains("tidy kept") && !log.contains("never\n"), "{log}");
+    assert!(g.gh(&["run", "view", &id, "--log-failed"]).contains("exit code 1"));
+    assert!(g.gh(&["run", "view", &id]).contains("Broken here"));
+    g.gh(&["run", "rerun", &id, "--failed"]);
+    g.gh(&["run", "watch", &id, "--exit-status", "-i", "1"]);
+    assert_eq!(jobs("[.jobs[].conclusion]|join(\",\")"), "success,success,success");
+    // The first job was not run again, and its log is still there.
+    assert!(g.gh(&["run", "view", &id, "--log"]).contains("a *** b"));
+
+    // A file with a mistake says so.
+    std::fs::write(d.home.join("work/.github/workflows/w.yml"), "on: push\njobs:\n  a:\n    steps: 3\n").unwrap();
+    g.push("Oops");
+    let (id, how) = g.ended();
+    assert_eq!(how, "failure");
+    assert!(g.gh(&["run", "view", &id, "--log"]).contains("Job 'a' has no 'steps:'"));
+}
+
+#[test]
+fn stopping_a_run_ends_everything_it_started() {
+    let (url, seen) = quiet_github();
+    let mut d = Daemon::start("flowstop", &url, |_| {});
+    let alive = |file: &std::path::Path| {
+        let size = |f: &std::path::Path| std::fs::metadata(f).map_or(0, |m| m.len());
+        let before = size(file);
+        std::thread::sleep(Duration::from_millis(700));
+        size(file) > before
+    };
+    let beat = d.home.join("beat");
+    {
+        let g = Gh::new(&d, seen);
+        g.with_flow(
+            true,
+            r#"
+on: { push: , workflow_dispatch: { inputs: { mode: { default: long } } } }
+concurrency: { group: only, cancel-in-progress: true }
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.mode == 'short' && 0.05 || 5 }}
+    steps:
+      - run: (while true; do echo x >> "$RUNNER_TEMP/../../../beat"; sleep 0.1; done) & sleep 0.5
+      - run: sleep 100
+      - if: cancelled()
+        run: echo "said goodbye"
+"#,
+        );
+        let wait = |want: bool| {
+            let begun = Instant::now();
+            while alive(&beat) != want {
+                assert!(begun.elapsed() < Duration::from_secs(20), "wanted {want}: {:?}", g.runs());
+            }
+        };
+        wait(true);
+        let first = g.runs()[0].id.to_string();
+        g.gh(&["run", "cancel", &first]);
+        assert_eq!(g.ended(), (first.clone(), "cancelled".into()));
+        assert!(!alive(&beat), "the background program is still there");
+        assert!(g.gh(&["run", "view", &first, "--log"]).contains("said goodbye"));
+        assert!(!d.home.join("work").join(format!("{first}-0")).exists());
+
+        g.gh(&["workflow", "run", "w.yml", "-f", "mode=short"]);
+        let (id, how) = g.ended();
+        assert_eq!(how, "failure");
+        assert!(g.gh(&["run", "view", &id]).contains("longer than it may"));
+
+        // A newer run takes the place of an older one.
+        g.push("One");
+        wait(true);
+        g.push("Two");
+        let begun = Instant::now();
+        while g.runs()[1].conclusion != "cancelled" {
+            assert!(begun.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        wait(true);
+    }
+    // Ending the daemon the hard way takes its programs along.
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    assert!(!alive(&beat), "the programs outlived the daemon");
+    std::fs::remove_file(d.home.join("gh.sock")).unwrap();
+    d.child = Command::new(env!("CARGO_BIN_EXE_gh-proxyd"))
+        .env("GH_LOCAL_PROXY_HOME", &d.home)
+        .env("GH_LOCAL_PROXY_CONTROL_PORT", d.control.port.to_string())
+        .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
+        .env("GH_CONFIG_DIR", d.home.join("gh"))
+        .env("GIT_CONFIG_GLOBAL", d.home.join("gitconfig"))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while !d.home.join("gh.sock").exists() {
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let r = d.send("GET /repos/local.pc/w/actions/runs?per_page=1", "");
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(v["workflow_runs"][0]["conclusion"], "cancelled");
+}
+
+#[test]
+fn workflows_do_not_set_each_other_off() {
+    let (url, seen) = quiet_github();
+    let d = Daemon::start("flowloop", &url, |_| {});
+    let g = Gh::new(&d, seen);
+    g.with_flow(
+        true,
+        r#"
+on: { push: { branches: [main, 'made/*'], paths-ignore: ['*.md'] }, pull_request: }
+jobs:
+  a:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git config user.name Bot; git config user.email bot@example.com
+          echo more >> made.txt; git add .; git commit -qm "Made by a workflow"; git push -q
+          git push -q origin HEAD:made/x; git checkout -q made/x; echo y > y; git add .; git commit -qm Y; git push -q origin made/x
+          gh pr create -t "From a workflow" -b "" --base main --head made/x
+  b:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: test -e y && test "$GITHUB_BASE_REF" = main && test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+"#,
+    );
+    let (id, how) = g.ended();
+    assert_eq!(how, "success", "{}", g.gh(&["run", "view", &id, "--log"]));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(g.runs().len(), 1, "{:?}", g.runs());
+    assert_eq!(g.gh(&["pr", "list", "--json", "title", "--jq", ".[].title"]), "From a workflow");
+    let w = &g.0;
+    w.git(&["pull", "-q"]);
+    std::fs::write(d.home.join("work/new.md"), "x").unwrap();
+    g.push("Only text");
+    assert_eq!(g.runs().len(), 1);
+    // Closing and opening it again by hand counts.
+    g.gh(&["pr", "close", "1"]);
+    g.gh(&["pr", "reopen", "1"]);
+    assert_eq!(g.ended().1, "success", "{}", g.gh(&["run", "view", &g.runs()[0].id.to_string(), "--log"]));
+    assert_eq!(g.runs().len(), 2);
+    g.gh(&["pr", "checks", "1"]);
+    assert_eq!(g.gh(&["pr", "view", "1", "--json", "statusCheckRollup", "--jq", "[.statusCheckRollup[].conclusion]|sort|join(\",\")"]), "SKIPPED,SUCCESS");
+}
+
+#[test]
+fn matrices_shells_and_artifacts() {
+    let (url, seen) = quiet_github();
+    let d = Daemon::start("flowmore", &url, |_| {});
+    let g = Gh::new(&d, seen);
+    let windows = r#"
+      - { shell: pwsh, run: '"P=åäö" >> $env:GITHUB_ENV; exit 0' }
+      - { shell: cmd, run: 'echo cmd %N%' }
+      - { shell: powershell, run: 'if ($env:P -ne "åäö") { exit 1 }' }"#;
+    let flow = r#"
+name: More
+run-name: For ${{ inputs.who }}
+on: { workflow_dispatch: { inputs: { who: { required: true }, loud: { type: boolean } } } }
+env: { N: "${{ inputs.who }}" }
+jobs:
+  make:
+    runs-on: ${{ matrix.os }}
+    strategy: { matrix: { os: [ubuntu-latest], n: [1, 2], include: [{ n: 2, extra: yes-please }] } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir -p out && echo "$N-${{ matrix.n }}-${{ matrix.extra }}-${{ inputs.loud }}" > out/${{ matrix.n }}.txtWINDOWS
+      - uses: actions/upload-artifact@v4
+        with: { name: "n${{ matrix.n }}", path: out/*.txt }
+  use:
+    needs: make
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: n*, merge-multiple: true }
+      - run: test "$(cat 1.txt 2.txt | tr '\n' ' ')" = "me-1--true me-2-yes-please-true "
+      - uses: someone/unknown-action@v1
+        continue-on-error: true
+"#;
+    g.with_flow(true, &flow.replace("WINDOWS", if cfg!(windows) { windows } else { "" }));
+    assert!(g.try_gh(&["workflow", "run", "More"]).1.contains("Required input 'who'"));
+    g.gh(&["workflow", "run", "More", "-f", "who=me", "-f", "loud=true"]);
+    let (id, how) = g.ended();
+    let log = g.gh(&["run", "view", &id, "--log"]);
+    assert_eq!(how, "success", "{log}");
+    assert!(log.contains("make (ubuntu-latest, 2, yes-please)") && log.contains("cannot run this action"), "{log}");
+    assert_eq!(g.runs()[0].title, "For me");
+    g.gh(&["run", "download", &id, "-n", "n2", "-D", "got"]);
+    assert_eq!(std::fs::read_to_string(d.home.join("work/got/2.txt")).unwrap(), "me-2-yes-please-true\n");
+    g.gh(&["run", "delete", &id]);
+    assert!(g.gh(&["run", "list"]).is_empty() && !d.home.join("runs").join(&id).exists());
+}
+
+#[test]
+fn new_repositories_go_to_the_chosen_folder() {
+    let (url, _seen) = quiet_github();
+    let mut d = Daemon::start("place", &url, |_| {});
+    let w = Work::new(&d);
+    w.git(&["remote", "remove", "origin"]);
+    assert_eq!(d.ask("POST /local/old", "").0, 200);
+    let spot = d.home.join("my repos");
+    let mut set = d.state().settings;
+    set.repo_folder = "not/whole".into();
+    assert_eq!(d.ask("POST /settings", &serde_json::to_string(&set).unwrap()).0, 400);
+    set.repo_folder = spot.display().to_string();
+    assert_eq!(d.ask("POST /settings", &serde_json::to_string(&set).unwrap()).0, 200);
+    assert_eq!(d.state().repo_folder, set.repo_folder);
+    assert_eq!(d.ask("POST /local/New", "").0, 200);
+    assert!(spot.join("New.git/HEAD").exists() && d.home.join("repos/old.git/HEAD").exists());
+    assert_eq!(d.ask("POST /local/new", "").0, 400);
+    w.git(&["push", "-q", "https://github.com/local.pc/new.git", "main"]);
+    assert_eq!(d.send("POST /repos/local.pc/new/issues", r#"{"title":"Here"}"#).status, 201);
+
+    // Both are there after a restart, also when the setting has changed since.
+    set.repo_folder = String::new();
+    d.ask("POST /settings", &serde_json::to_string(&set).unwrap());
+    again(&mut d);
+    let all = d.state().local;
+    let new = all.iter().find(|r| r.name == "New").unwrap();
+    assert_eq!((all.len(), new.branch.as_deref(), new.items.len()), (2, Some("main"), 1));
+
+    // As if the drive was taken out. The name stays taken until it is let go.
+    std::fs::rename(&spot, d.home.join("away")).unwrap();
+    assert!(d.state().local.iter().any(|r| r.name == "New" && r.missing));
+    assert!(d.ask("POST /local/new", "").1.contains("cannot be found"));
+    std::fs::rename(d.home.join("away"), &spot).unwrap();
+    assert!(!d.state().local.iter().any(|r| r.missing));
+    assert_eq!(d.ask("POST /local/new/forget", "").0, 400);
+    std::fs::rename(&spot, d.home.join("away")).unwrap();
+    assert_eq!(d.ask("POST /local/new/forget", "").0, 200);
+    assert_eq!(d.ask("POST /local/new", "").0, 200);
+    // A new one with an old name starts with nothing.
+    assert!(d.state().local.iter().all(|r| r.items.is_empty()));
+}
+
+fn again(d: &mut Daemon) {
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    std::fs::remove_file(d.home.join("gh.sock")).unwrap();
+    d.child = Command::new(env!("CARGO_BIN_EXE_gh-proxyd"))
+        .env("GH_LOCAL_PROXY_HOME", &d.home)
+        .env("GH_LOCAL_PROXY_CONTROL_PORT", d.control.port.to_string())
+        .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
+        .env("GH_CONFIG_DIR", d.home.join("gh"))
+        .env("GIT_CONFIG_GLOBAL", d.home.join("gitconfig"))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while !d.home.join("gh.sock").exists() {
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    d.control = serde_json::from_slice(&std::fs::read(d.home.join("control.json")).unwrap()).unwrap();
+}
+
+#[test]
+fn existing_projects_can_be_added() {
+    let (url, seen) = quiet_github();
+    let d = Daemon::start("adopt", &url, |_| {});
+    let g = Gh::new(&d, seen);
+    let w = &g.0;
+    let add = |path: std::path::PathBuf, name: &str| d.ask("POST /adopt", &serde_json::json!({ "path": path, "name": name }).to_string());
+    let work = d.home.join("work");
+    w.git(&["tag", "v1"]);
+    w.git(&["branch", "side"]);
+    // Hooks of the project have no say in this.
+    std::fs::write(work.join(".git/hooks/pre-push"), "#!/bin/sh\nexit 1\n").unwrap();
+    assert_eq!(add(work.clone(), "My-App"), (200, "My-App".into()));
+    std::fs::remove_file(work.join(".git/hooks/pre-push")).unwrap();
+    let repo = || d.state().local.into_iter().find(|r| r.name == "My-App").unwrap();
+    assert_eq!((repo().branch.as_deref(), repo().branches), (Some("main"), 2));
+    assert_eq!(w.git(&["remote", "get-url", "origin"]), "http://github.com/local.pc/My-App.git");
+    assert_eq!(w.git(&["config", "remote.origin.url"]), "https://github.com/local.pc/My-App.git");
+    assert!(add(work.join(".git/.."), "again").0 == 200 && d.state().local.len() == 1);
+
+    // What is not in there yet shows up by itself.
+    std::fs::write(work.join("new.txt"), "x").unwrap();
+    w.commit("two");
+    std::fs::write(work.join("other.txt"), "x").unwrap();
+    let begun = Instant::now();
+    let p = loop {
+        let p = repo().project.unwrap();
+        if p.ahead == 1 || begun.elapsed() > Duration::from_secs(20) {
+            break p;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!((p.branch.as_str(), p.ahead, p.changed > 0, p.missing), ("main", 1, true, false));
+    // Plain push and gh find their way.
+    w.git(&["push", "-q"]);
+    g.gh(&["issue", "create", "-t", "Works", "-b", ""]);
+    assert_eq!(repo().items.len(), 1);
+
+    // A project from GitHub keeps its own remote.
+    w.at("", &["init", "-q", "hubby"]);
+    w.at("hubby", &["remote", "add", "origin", "https://github.com/o/r.git"]);
+    w.at("hubby", &["commit", "-q", "--allow-empty", "-m", "x"]);
+    assert_eq!(add(d.home.join("hubby"), "").1, "hubby");
+    assert_eq!(w.at("hubby", &["config", "remote.origin.url"]), "https://github.com/o/r.git");
+    assert_eq!(w.at("hubby", &["config", "remote.local.url"]), "https://github.com/local.pc/hubby.git");
+
+    // A bare one stays where it is, and can be let go.
+    w.at("", &["clone", "-q", "--bare", "work", "Shared.git"]);
+    assert_eq!(add(d.home.join("Shared.git"), "").1, "Shared");
+    assert!(!d.home.join("repos/shared.git").exists());
+    w.at("", &["clone", "-q", "https://github.com/local.pc/shared.git", "copy"]);
+    assert_eq!(d.ask("POST /local/shared/forget", "").0, 200);
+    assert!(d.home.join("Shared.git/HEAD").exists() && d.state().local.len() == 2);
+
+    // Mistakes leave nothing behind.
+    std::fs::create_dir_all(d.home.join("plain")).unwrap();
+    assert_eq!(add(d.home.join("nowhere"), "").0, 400);
+    w.at("", &["clone", "-q", "--depth=1", &format!("file://{}", work.display().to_string().replace('\\', "/")), "shallow"]);
+    w.at("shallow", &["remote", "remove", "origin"]);
+    let (status, said) = add(d.home.join("shallow"), "");
+    assert_eq!(status, 400, "{said}");
+    assert!(!d.home.join("repos/shallow.git").exists() && d.state().local.len() == 2);
+}
