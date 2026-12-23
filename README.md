@@ -6,6 +6,16 @@ you approve them.
 
 ![Repositories: every gh command, per repository](screenshot-repositories.png)
 
+## Install
+
+Get the installer or the zip from the
+[release page](https://github.com/NeoTech/gh-local-proxy/releases). It needs
+64-bit Windows, and `git` and `gh`. The installer is for your user only and
+needs no administrator. With the zip, unpack all files to one folder and start
+`gh-local-proxy.exe`. The programs are not signed, so Windows may warn the first
+time; `SHA256SUMS.txt` has the checksums. Uninstalling leaves your settings and
+local repositories in `%USERPROFILE%\.gh-local-proxy`.
+
 ## Build and run
 
 Needs Rust with the MSVC toolchain, and `gh`.
@@ -169,6 +179,13 @@ Local repositories are in `repos`, their issues and pull requests in
 installed `git` and `gh` in an isolated setup.
 `cargo build --features gh-local-proxy/shots` adds a mode that saves a picture
 of every screen to the folder in `GH_LOCAL_PROXY_SHOTS`.
+
+## Release
+
+`release.ps1` runs the tests and builds the installer and the zip on this
+computer, without GitHub Actions. `release.ps1 -Publish` also uploads them to
+the release page, tagged with the version in `Cargo.toml` and with the notes for
+it in `CHANGELOG.md`. Needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 ## License
 

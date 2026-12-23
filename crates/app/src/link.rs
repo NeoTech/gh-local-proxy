@@ -58,6 +58,13 @@ impl Link {
     }
 }
 
+/// Stops a daemon that is running, and waits until it is gone.
+pub fn stop_daemon() {
+    let (out, _news) = channel();
+    let mut w = Worker { ctx: egui::Context::default(), out, control: None, since: 0, started: 0.0, online: true };
+    let _ = w.act(Ask::Stop);
+}
+
 struct Worker {
     ctx: egui::Context,
     out: Sender<News>,

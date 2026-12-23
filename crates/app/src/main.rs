@@ -17,6 +17,12 @@ mod tray;
 mod widgets;
 
 fn main() -> eframe::Result {
+    // For the installer: files in use cannot be replaced.
+    if std::env::args().nth(1).as_deref() == Some("--quit") {
+        tray::quit_running();
+        link::stop_daemon();
+        return Ok(());
+    }
     if !tray::first() {
         return Ok(());
     }

@@ -112,18 +112,48 @@ mod here {
         }
     }
 
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject};
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
     static BELL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
-    /// False when the app already runs. That one then shows its window.
-    pub fn first() -> bool {
+    /// One name for each home folder and purpose.
+    fn name(what: &str) -> Vec<u16> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
         glp_core::home_dir().hash(&mut h);
-        let name: Vec<u16> = format!("Local\\GhLocalProxy-{:x}\0", h.finish()).encode_utf16().collect();
+        format!("Local\\GhLocalProxy-{:x}{what}\0", h.finish()).encode_utf16().collect()
+    }
+
+    /// Asks the running app to quit, and waits for it.
+    pub fn quit_running() {
+        let begun = std::time::Instant::now();
+        loop {
+            // SAFETY: the names end with a zero and outlive the calls, and each
+            // handle is closed once.
+            unsafe {
+                let bell = OpenEventW(EVENT_MODIFY_STATE, 0, name("").as_ptr());
+                if bell.is_null() {
+                    return;
+                }
+                CloseHandle(bell);
+                let quit = OpenEventW(EVENT_MODIFY_STATE, 0, name("-quit").as_ptr());
+                if !quit.is_null() {
+                    SetEvent(quit);
+                    CloseHandle(quit);
+                }
+            }
+            if begun.elapsed().as_secs() > 20 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    /// False when the app already runs. That one then shows its window.
+    pub fn first() -> bool {
+        let name = name("");
         // SAFETY: the name ends with a zero and outlives the call. The handle is
         // kept for as long as the app runs.
         unsafe {
@@ -142,8 +172,17 @@ mod here {
         true
     }
 
-    fn listen(send: impl Fn(Wish) + Send + 'static) {
+    fn listen(send: impl Fn(Wish) + Send + Sync + 'static) {
         let Some(bell) = BELL.get().copied() else { return };
+        let send = std::sync::Arc::new(send);
+        let s = send.clone();
+        std::thread::spawn(move || {
+            // SAFETY: as below.
+            let quit = unsafe { CreateEventW(std::ptr::null(), 0, 0, name("-quit").as_ptr()) };
+            if !quit.is_null() && unsafe { WaitForSingleObject(quit, INFINITE) } == 0 {
+                s(Wish::Quit);
+            }
+        });
         std::thread::spawn(move || {
             // SAFETY: the handle is never closed.
             while unsafe { WaitForSingleObject(bell as _, INFINITE) } == 0 {
@@ -167,6 +206,9 @@ impl Tray {
 
     pub fn say(&mut self, _: bool, _: String) {}
 }
+
+#[cfg(not(windows))]
+pub fn quit_running() {}
 
 #[cfg(not(windows))]
 pub fn first() -> bool {
