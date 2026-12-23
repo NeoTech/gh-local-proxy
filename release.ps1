@@ -15,6 +15,24 @@ function Invoke-Tool([string]$What, [scriptblock]$Do) {
     if ($LASTEXITCODE -ne 0) { throw "$What failed" }
 }
 
+# GitHub's ssh does not always answer. Gives up on a dead connection and tries again.
+function Invoke-GitHub([scriptblock]$Do) {
+    $before = $env:GIT_SSH_COMMAND
+    if (-not $before -and -not (git config core.sshCommand)) {
+        $env:GIT_SSH_COMMAND = 'ssh -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3'
+    }
+    try {
+        foreach ($try in 1..5) {
+            $said = & $Do
+            if ($LASTEXITCODE -eq 0) { return $said }
+            Write-Host "GitHub did not answer (try $try of 5)"
+            Start-Sleep -Seconds 3
+        }
+        throw 'GitHub cannot be reached'
+    }
+    finally { $env:GIT_SSH_COMMAND = $before }
+}
+
 $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
 $tag = "v$version"
 $triple = 'x86_64-pc-windows-msvc'
@@ -33,9 +51,10 @@ if (-not $notes) { throw "CHANGELOG.md says nothing about $version" }
 if ($Publish) {
     # What is published must be what everybody can read.
     if (git status --porcelain) { throw 'There are changes that are not committed' }
-    Invoke-Tool 'Look at GitHub' { git fetch -q origin main }
+    Write-Host '== Look at GitHub'
+    Invoke-GitHub { git fetch -q origin main }
     if ((git rev-parse HEAD) -ne (git rev-parse origin/main)) { throw 'main on GitHub is not the same as here. Push first.' }
-    if (git ls-remote --tags origin $tag) { throw "$tag exists already. Raise the version in Cargo.toml." }
+    if (Invoke-GitHub { git ls-remote --tags origin $tag }) { throw "$tag exists already. Raise the version in Cargo.toml." }
 }
 
 if (-not $SkipTests) { Invoke-Tool 'Test' { cargo test -q --workspace } }
@@ -62,7 +81,9 @@ foreach ($d in $files, $out) {
     New-Item -ItemType Directory $d | Out-Null
 }
 
-$bash = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) 'bin\bash.exe'
+# Git's own folder, wherever the git that was found is in it.
+$bash = Join-Path (git --exec-path) '..\..\..\bin\bash.exe'
+if (-not (Test-Path $bash)) { throw 'Git Bash was not found' }
 $targetBefore = $env:CARGO_TARGET_DIR
 $env:CARGO_TARGET_DIR = $dist
 try { Invoke-Tool 'Build for Linux' { & $bash linux.sh build -q --release --locked -p gh-proxyd -p glp } }
