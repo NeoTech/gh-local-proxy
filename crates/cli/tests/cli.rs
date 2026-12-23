@@ -118,7 +118,7 @@ fn a_computer_without_a_desktop() {
     pc.glp(&["repo", "workflows", "notes", "on"]);
     assert_eq!(pc.json(&["repo", "list"]).as_array().unwrap().len(), 2);
     pc.fails(&["repo", "new", "../x"]);
-    assert!(pc.fails(&["repo", "forget", "mine"]).contains("made here"));
+    assert!(pc.fails(&["repo", "forget", "nope"]).contains("no local repository"));
     assert_eq!(pc.glp(&["log", "-n", "2"]).lines().count(), 2);
 
     pc.glp(&["stop"]);

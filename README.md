@@ -187,7 +187,9 @@ Off by default. Turn on **Run workflows** for a repository in the app, and its
 `cancel` and `gh pr checks` show and steer them.
 
 Click a run in the app to see its jobs, steps and log while it goes on. Each
-workflow file has its own switch, the same one as `gh workflow disable`.
+workflow file has two switches: **This PC** and **GitHub**. The second one turns the
+workflow off or on at GitHub Actions at once, for a repository that is there too.
+They are the same as `gh workflow disable` with `-R local.pc/NAME` or `-R OWNER/NAME`.
 
 There is no Docker and no sandbox: the commands run directly, with your user
 rights. Only turn it on for projects you trust. Workflows get a token that opens
@@ -247,7 +249,7 @@ For a single command, add `-R local.pc/NAME` or `-R OWNER/NAME`.
 | `glp log -f` | Follow the requests |
 | `glp work-locally on` | `gh repo create` stays on this computer |
 | `glp repo list`, `new`, `add`, `show NAME` | Local repositories |
-| `glp repo workflows NAME on` | Run its workflows here, or one with `--file` |
+| `glp repo workflows NAME on` | Run its workflows here, or one with `--file`. With `--github` it is about GitHub Actions |
 | `glp repo push-all NAME` | Play everything back to GitHub |
 | `glp settings` | Show or change settings |
 

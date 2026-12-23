@@ -45,6 +45,8 @@ pub struct App {
     pub look: Option<glp_core::Look>,
     /// Bring it into view once it is there.
     pub show_run: bool,
+    /// When GitHub was last asked which workflows it runs, by repository.
+    pub asked: std::collections::HashMap<String, std::time::Instant>,
     /// A folder dialog to open, and the one that is open.
     pub pick: Option<Pick>,
     picking: Option<(Pick, Receiver<Option<PathBuf>>)>,
@@ -133,6 +135,7 @@ impl App {
             sending: None,
             look: None,
             show_run: false,
+            asked: Default::default(),
             pick: None,
             picking: None,
             // Pictures for checking the look need no icon.
@@ -379,12 +382,23 @@ impl eframe::App for App {
         egui::Panel::left("side").exact_size(236.0).resizable(false).frame(frame(PANEL, 16, 14)).show(ui, |ui| {
             if let Some(s) = self.model.state.as_ref().filter(|_| !self.model.offline) {
                 let line = |ui: &mut Ui| {
+                    let mine = glp_core::Build::this();
                     ui.horizontal(|ui| {
-                        ui.label(dim(format!("Running {}", span(glp_core::now() - s.started))).small());
+                        ui.label(mono(format!("v{}", s.version)).color(GREEN));
+                        let about = "The commit it was built from. A plus means that there were changes in it that are in no commit.";
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(mono(format!("v{}", s.version)).color(GREEN));
+                            ui.label(mono(&s.build.commit).color(DIM)).on_hover_text(about);
                         });
                     });
+                    if s.build.at > 0.0 {
+                        ui.label(dim(format!("Built {}", ago(s.build.at))).small());
+                    }
+                    ui.label(dim(format!("Running for {}", span(glp_core::now() - s.started))).small());
+                    // After an update one of them can still be the old one.
+                    if s.version != env!("CARGO_PKG_VERSION") || s.build != mine {
+                        let text = format!("This window is v{} {}. Quit and start again.", env!("CARGO_PKG_VERSION"), mine.commit);
+                        ui.add(egui::Label::new(egui::RichText::new(text).color(AMBER).small()).wrap());
+                    }
                 };
                 egui::Panel::bottom("uptime").frame(Frame::new().inner_margin(Margin::symmetric(0, 6))).show(ui, line);
             }

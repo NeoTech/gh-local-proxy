@@ -19,7 +19,7 @@ macro_rules! say {
 }
 
 #[derive(Parser)]
-#[command(name = "glp", version, about = "Controls GH Local Proxy from the command line", arg_required_else_help = true)]
+#[command(name = "glp", version = glp_core::VERSION, about = "Controls GH Local Proxy from the command line", arg_required_else_help = true)]
 struct Cli {
     /// Print JSON, for scripts
     #[arg(long, global = true)]
@@ -108,7 +108,7 @@ enum Repo {
         #[arg(long)]
         skip: bool,
     },
-    /// Take one off the list that was a bare repository already. Its folder stays
+    /// Take one off the list. Nothing is deleted, and adding it again brings it back
     Forget { name: String },
     /// Let its workflows run on this computer, or stop that
     Workflows {
@@ -120,6 +120,9 @@ enum Repo {
         /// Whether that file's gh may use your GitHub login, instead of whether it runs
         #[arg(long, requires = "file")]
         login: bool,
+        /// Whether GitHub runs that file, instead of this computer
+        #[arg(long, requires = "file", conflicts_with = "login")]
+        github: bool,
     },
     /// Stop a workflow run
     StopRun { id: u64 },
@@ -349,6 +352,17 @@ fn repos(c: &mut Client, repo: Repo, json: bool, done: impl Fn(&str)) -> Result<
             if let Some(e) = &o.error {
                 say!("Stopped at  {}", clean(e));
             }
+            c.run(Command::AskGithub(name.clone()))?;
+            let r = asked(c, &name)?;
+            for f in &r.flows {
+                let there = match f.github {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "not there",
+                };
+                let file = f.path.rsplit('/').next().unwrap_or("");
+                say!("Workflow    {}  this computer: {}, GitHub: {there}", clean(file), if f.on && r.run_workflows { "on" } else { "off" });
+            }
         }
         Repo::PushAll { name, to, public, private, existing, skip } => {
             let public = (public || private).then_some(public);
@@ -389,9 +403,17 @@ fn repos(c: &mut Client, repo: Repo, json: bool, done: impl Fn(&str)) -> Result<
             c.run(Command::Forget(name))?;
             done("Taken off the list. Its folder is still there.");
         }
-        Repo::Workflows { name, switch, file: Some(file), login } => {
+        Repo::Workflows { name, switch, file: Some(file), github: true, .. } => {
             let on = switch == Switch::On;
-            let how = if login { glp_core::FlowChange { file, login: Some(on), on: None } } else { glp_core::FlowChange { file, on: Some(on), login: None } };
+            c.run(Command::Workflow { repo: name.clone(), how: glp_core::FlowChange { file, github: Some(on), ..Default::default() } })?;
+            if let Some(e) = asked(c, &name)?.flows_error {
+                return Err(e);
+            }
+            done(if on { "GitHub runs this workflow." } else { "GitHub does not run this workflow any more." });
+        }
+        Repo::Workflows { name, switch, file: Some(file), login, .. } => {
+            let on = switch == Switch::On;
+            let how = if login { glp_core::FlowChange { file, login: Some(on), ..Default::default() } } else { glp_core::FlowChange { file, on: Some(on), ..Default::default() } };
             c.run(Command::Workflow { repo: name, how })?;
             done(match (login, on) {
                 (false, true) => "This workflow is on.",
@@ -411,6 +433,17 @@ fn repos(c: &mut Client, repo: Repo, json: bool, done: impl Fn(&str)) -> Result<
         }
     }
     Ok(())
+}
+
+/// Waits until GitHub has answered about its workflows.
+fn asked(c: &mut Client, name: &str) -> Result<glp_core::LocalRepo, String> {
+    loop {
+        let r = local(c, name)?;
+        if !r.flows_asking {
+            return Ok(r);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
 }
 
 fn local(c: &mut Client, name: &str) -> Result<glp_core::LocalRepo, String> {
@@ -470,14 +503,15 @@ fn status(s: &Snapshot, json: bool) {
     if json {
         let quotas = &s.quotas;
         let v = json!({
-            "version": s.version, "listening": s.listening, "listen_error": s.listen_error, "gh_routed": gh, "pushes_routed": pushes,
+            "version": s.version, "build": s.build.commit, "listening": s.listening, "listen_error": s.listen_error, "gh_routed": gh, "pushes_routed": pushes,
             "waiting": held, "stats": s.stats, "quotas": quotas, "local_repositories": s.local.len(),
         });
         say!("{}", pretty(&v));
         return;
     }
     let way = |on| if on { "through the proxy" } else { "straight to GitHub" };
-    say!("Daemon      {} on {}, up since {}", s.version, s.listening, ago(s.started));
+    let build = if s.build.commit.is_empty() { String::new() } else { format!(" ({})", s.build.commit) };
+    say!("Daemon      {}{build} on {}, up since {}", s.version, s.listening, ago(s.started));
     if let Some(e) = &s.listen_error {
         say!("            {e}");
     }

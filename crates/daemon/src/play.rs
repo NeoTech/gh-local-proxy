@@ -25,7 +25,7 @@ pub struct Playback {
 }
 
 /// The answer's status, when there was one, and what gh said.
-type No = (Option<u16>, String);
+pub type No = (Option<u16>, String);
 
 pub fn outbox(state: &State, repo: &str, upstream: String, public: bool, steps: &[Step]) -> Outbox {
     let play = state.plays.lock().unwrap().get(&repo.to_ascii_lowercase()).cloned().unwrap_or_default();
@@ -80,6 +80,47 @@ pub fn start(state: &Arc<State>, name: &str, how: PushAll) -> Result<(), String>
     Ok(())
 }
 
+/// Lets gh ask GitHub. `routed` says that gh goes through us, and `pass` that the
+/// person approved this already.
+pub async fn api(state: &State, routed: bool, pass: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, No> {
+    let mut cmd = Command::new("gh");
+    cmd.args(["api", "--hostname", "github.com", "-X", method, path]);
+    if routed {
+        cmd.args(["-H", &format!("{PASS}: {pass}")]);
+    } else if method != "GET" {
+        // Otherwise the proxy sees to it that GitHub is not hurried.
+        let gap = state.settings.borrow().throttle.write_gap_ms;
+        tokio::time::sleep(Duration::from_millis(gap as u64)).await;
+    }
+    if body.is_some() {
+        cmd.args(["--input", "-"]);
+    }
+    cmd.env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env_remove("GH_REPO").env_remove("GH_DEBUG");
+    cmd.current_dir(&state.home).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // no console window
+    let odd = |e: std::io::Error| (None, format!("Could not run gh: {e}"));
+    let mut child = cmd.spawn().map_err(odd)?;
+    let mut stdin = child.stdin.take().unwrap();
+    let text = body.map(|b| b.to_string()).unwrap_or_default();
+    let feed = async move {
+        let _ = stdin.write_all(text.as_bytes()).await;
+    };
+    let long = Duration::from_secs(20 * 60);
+    let both = async { tokio::join!(feed, child.wait_with_output()).1 };
+    let out = tokio::time::timeout(long, both).await.map_err(|_| (None, "GitHub took too long.".to_owned()))?.map_err(odd)?;
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    // GraphQL reports errors in a good answer.
+    if out.status.success() && answer.get("errors").is_none() {
+        return Ok(answer);
+    }
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let status = said.rsplit_once("(HTTP ").and_then(|(_, t)| t.get(..3)?.parse().ok());
+    // gh leaves out what was wrong with which field.
+    let more: Vec<&str> = answer["errors"].as_array().into_iter().flatten().filter_map(|e| e["message"].as_str().or(e.as_str())).collect();
+    Err((status, [said, more.join(". ")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")))
+}
+
 struct Player {
     state: Arc<State>,
     key: String,
@@ -91,43 +132,8 @@ struct Player {
 
 impl Player {
     async fn api(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, No> {
-        let mut cmd = Command::new("gh");
-        cmd.args(["api", "--hostname", "github.com", "-X", method, path]);
-        if self.routed {
-            let pass = self.state.plays.lock().unwrap().get(&self.key).map(|p| p.pass.clone()).unwrap_or_default();
-            cmd.args(["-H", &format!("{PASS}: {pass}")]);
-        } else if method != "GET" {
-            // Otherwise the proxy sees to it that GitHub is not hurried.
-            let gap = self.state.settings.borrow().throttle.write_gap_ms;
-            tokio::time::sleep(Duration::from_millis(gap as u64)).await;
-        }
-        if body.is_some() {
-            cmd.args(["--input", "-"]);
-        }
-        cmd.env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env_remove("GH_REPO").env_remove("GH_DEBUG");
-        cmd.current_dir(&self.state.home).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // no console window
-        let odd = |e: std::io::Error| (None, format!("Could not run gh: {e}"));
-        let mut child = cmd.spawn().map_err(odd)?;
-        let mut stdin = child.stdin.take().unwrap();
-        let text = body.map(|b| b.to_string()).unwrap_or_default();
-        let feed = async move {
-            let _ = stdin.write_all(text.as_bytes()).await;
-        };
-        let long = Duration::from_secs(20 * 60);
-        let both = async { tokio::join!(feed, child.wait_with_output()).1 };
-        let out = tokio::time::timeout(long, both).await.map_err(|_| (None, "GitHub took too long.".to_owned()))?.map_err(odd)?;
-        let answer: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-        // GraphQL reports errors in a good answer.
-        if out.status.success() && answer.get("errors").is_none() {
-            return Ok(answer);
-        }
-        let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        let status = said.rsplit_once("(HTTP ").and_then(|(_, t)| t.get(..3)?.parse().ok());
-        // gh leaves out what was wrong with which field.
-        let more: Vec<&str> = answer["errors"].as_array().into_iter().flatten().filter_map(|e| e["message"].as_str().or(e.as_str())).collect();
-        Err((status, [said, more.join(". ")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")))
+        let pass = self.state.plays.lock().unwrap().get(&self.key).map(|p| p.pass.clone()).unwrap_or_default();
+        api(&self.state, self.routed, &pass, method, path, body).await
     }
 
     async fn here(&self, method: &str, rest: &str, body: Option<Value>) -> Result<Value, No> {
@@ -518,9 +524,9 @@ fn gone(r: Result<Value, No>) -> Result<Option<u64>, String> {
 
 pub const PASS: &str = "x-glp-play";
 
-/// Whether a request belongs to a playback that goes on now.
+/// Whether a request belongs to something the person started and that goes on now.
 pub fn passes(state: &State, pass: &str) -> bool {
-    !pass.is_empty() && state.plays.lock().unwrap().values().any(|p| p.running && p.pass == pass)
+    !pass.is_empty() && (state.passes.lock().unwrap().contains(pass) || state.plays.lock().unwrap().values().any(|p| p.running && p.pass == pass))
 }
 
 /// A new repository that has to land here, although nothing in the request

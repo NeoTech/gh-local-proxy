@@ -585,15 +585,18 @@ pub fn clean_up(state: &State) {
 /// The workflow files of a repository, and what they may do.
 pub fn flows(forge: &Forge, repo: &Repo) -> Vec<glp_core::LocalFlow> {
     let all = api(forge).workflows(repo).into_iter();
-    all.map(|(path, name)| glp_core::LocalFlow { on: !repo.stopped.contains(&path), login: repo.trusted.contains(&path), path, name }).collect()
+    all.map(|(path, name)| glp_core::LocalFlow { on: !repo.stopped.contains(&path), login: repo.trusted.contains(&path), github: None, path, name }).collect()
 }
 
 /// Changes what one workflow may do.
-pub fn change(state: &State, name: &str, how: &glp_core::FlowChange) -> Result<(), String> {
+pub fn change(state: &Arc<State>, name: &str, how: &glp_core::FlowChange) -> Result<(), String> {
     let forge = state.forge();
     let mut repo = forge.repo(name).map_err(|e| e.text)?;
     let hit = |f: &glp_core::LocalFlow| f.path == how.file || f.path.rsplit('/').next() == Some(&how.file);
     let path = flows(&forge, &repo).into_iter().find(hit).ok_or(format!("There is no workflow file {}.", how.file))?.path;
+    if how.github.is_some() && repo.upstream.is_empty() {
+        return Err("This repository is not on GitHub yet.".into());
+    }
     if let Some(on) = how.on {
         repo.stopped.retain(|p| *p != path);
         if !on {
@@ -612,7 +615,10 @@ pub fn change(state: &State, name: &str, how: &glp_core::FlowChange) -> Result<(
     if how.on == Some(false) {
         open.into_iter().for_each(|id| crate::runner::cancel(state, id));
     }
-    Ok(())
+    match how.github {
+        Some(on) => crate::there::ask(state, name, Some((path, on))),
+        None => Ok(()),
+    }
 }
 
 pub fn switch(state: &State, name: &str, on: bool) -> Result<(), String> {

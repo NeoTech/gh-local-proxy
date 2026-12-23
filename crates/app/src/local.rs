@@ -110,7 +110,8 @@ impl App {
                     if ui.button("Open folder").clicked() {
                         let _ = std::process::Command::new("explorer").arg(&r.path).spawn();
                     }
-                    if (r.in_place || r.missing) && ui.button("Remove from list").on_hover_text("The folder and its files stay as they are.").clicked() {
+                    let about = format!("Deletes nothing: {} and your project folder stay as they are. To get it back with its issues, add one of them again under Add an existing project.", r.path);
+                    if ui.add_enabled(!self.model.offline, egui::Button::new("Remove from list")).on_hover_text(about).clicked() {
                         self.asks.push(Ask::Do(Command::Forget(r.name.clone())));
                     }
                 });
@@ -215,20 +216,27 @@ impl App {
             return;
         }
         ui.add_space(4.0);
-        let head = format!("Run workflows ({})", plural(r.workflows as u64, "file", "files"));
+        let head = format!("Run workflows on this PC ({})", plural(r.workflows as u64, "file", "files"));
         let about = "Runs the commands in .github/workflows on this PC, with your user rights, when you push. Only for projects you trust.";
         setting(ui, &head, about, |ui| {
             let mut on = r.run_workflows;
             ui.add_enabled_ui(!self.model.offline, |ui| {
-                if switch(ui, &mut on, "Run workflows").changed() {
+                if switch(ui, &mut on, "Run workflows on this PC").changed() {
                     self.asks.push(Ask::Do(Command::Workflows { repo: r.name.clone(), on }));
                 }
             });
         });
-        if r.run_workflows {
-            for f in &r.flows {
-                self.flow(ui, r, f);
-            }
+        for f in &r.flows {
+            self.flow(ui, r, f);
+        }
+        if let Some(e) = &r.flows_error {
+            ui.label(egui::RichText::new(e).color(RED));
+        }
+        // Someone can switch them on GitHub's page too.
+        let old = self.asked.get(&r.path).is_none_or(|t| t.elapsed().as_secs() > 60);
+        if old && !self.model.offline && !r.flows.is_empty() && !r.outbox.target.is_empty() {
+            self.asked.insert(r.path.clone(), std::time::Instant::now());
+            self.asks.push(Ask::Do(Command::AskGithub(r.name.clone())));
         }
         if r.runs.is_empty() {
             if r.run_workflows {
@@ -252,19 +260,40 @@ impl App {
     }
 
     fn flow(&mut self, ui: &mut Ui, r: &LocalRepo, f: &LocalFlow) {
-        let mut change = |on, login| self.asks.push(Ask::Do(Command::Workflow { repo: r.name.clone(), how: FlowChange { file: f.path.clone(), on, login } }));
+        let mut change = |how: FlowChange| {
+            let how = FlowChange { file: f.path.clone(), ..how };
+            self.asks.push(Ask::Do(Command::Workflow { repo: r.name.clone(), how }));
+        };
+        let offline = self.model.offline;
         ui.horizontal(|ui| {
-            let (mut on, mut login) = (f.on, f.login);
-            if switch(ui, &mut on, &f.name).changed() {
-                change(Some(on), None);
-            }
-            ui.label(&f.name);
-            ui.label(mono(f.path.rsplit('/').next().unwrap_or("")).color(DIM));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let about = "Off: gh in this workflow reaches only this PC.\nOn: it can do on GitHub whatever you can, such as publish a release. The workflow does not see your login, and changes wait under Held changes if you turned that on.";
-                if ui.add_enabled(f.on, egui::Checkbox::new(&mut login, "May use my GitHub login")).on_hover_text(about).changed() {
-                    change(None, Some(login));
+                let here = f.on && r.run_workflows;
+                let mut login = f.login;
+                let about = "Off: gh in this workflow reaches only this PC.\nOn: when it runs on this PC, it can do on GitHub whatever you can, such as publish a release. The workflow does not see your login, and changes wait under Held changes if you turned that on.";
+                if ui.add_enabled(here && !offline, egui::Checkbox::new(&mut login, "May use my GitHub login")).on_hover_text(about).changed() {
+                    change(FlowChange { login: Some(login), ..Default::default() });
                 }
+                ui.add_space(14.0);
+                let about = match (r.outbox.target.as_str(), f.github) {
+                    ("", _) => "This repository is not on GitHub yet.".to_owned(),
+                    (_, None) if r.flows_asking => "Asking GitHub…".to_owned(),
+                    (to, None) => format!("Not found in {to}. Push it there first, or check your internet."),
+                    (to, Some(true)) => format!("GitHub Actions runs it for {to}. Click to stop that. Takes effect at once."),
+                    (to, Some(false)) => format!("GitHub Actions does not run it for {to}. Click to let it. Takes effect at once."),
+                };
+                let can = f.github.is_some() && !r.flows_asking && !offline;
+                if place(ui, "GitHub", f.github == Some(true), can, &about) {
+                    change(FlowChange { github: f.github.map(|on| !on), ..Default::default() });
+                }
+                let about = if r.run_workflows { "Runs here when you push to this local repository." } else { "Turn on Run workflows on this PC first." };
+                if place(ui, "This PC", here, r.run_workflows && !offline, about) {
+                    change(FlowChange { on: Some(!f.on), ..Default::default() });
+                }
+                ui.label(dim("Runs on"));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(&f.name);
+                    ui.add(egui::Label::new(mono(f.path.rsplit('/').next().unwrap_or("")).color(DIM)).truncate());
+                });
             });
         });
     }
@@ -505,4 +534,14 @@ pub fn fill(ui: &mut Ui, name: &str) {
     ui.label(dim("Or start empty:"));
     let clone = format!("git clone {}", address(name));
     copy_line(ui, &clone, &clone);
+}
+
+/// One of the places a workflow can run. True when it was clicked.
+fn place(ui: &mut Ui, name: &str, on: bool, can: bool, about: &str) -> bool {
+    let mut now = on;
+    ui.add_enabled_ui(can, |ui| {
+        ui.label(name);
+        switch(ui, &mut now, name).on_hover_text(about).on_disabled_hover_text(about).changed()
+    })
+    .inner
 }

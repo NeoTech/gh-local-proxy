@@ -156,8 +156,8 @@ impl App {
             ui.label(dim("They then run on this PC when you push or open a pull request, without Docker and with your user rights. Only turn this on for projects you trust."));
             copy_line(ui, "gh run list", "gh run list");
             copy_line(ui, "gh pr checks", "gh pr checks");
-            ui.label(dim("Click a run under Local repositories to see its steps and log while it goes on. Each workflow file can be switched off by itself."));
-            ui.label(dim("To run a job only here and never on GitHub, add this line to the job:"));
+            ui.label(dim("Click a run under Local repositories to see its steps and log while it goes on. For each workflow file you choose where it runs: on this PC, on GitHub, on both or on neither."));
+            ui.label(dim("To keep a single job off GitHub, also in copies of the project, add this line to the job:"));
             let only = format!("if: github.repository_owner == '{LOCAL_OWNER}'");
             copy_line(ui, &only, &only);
             ui.label(dim("A workflow can publish a release without GitHub Actions if you turn on May use my GitHub login for it. Name the repository on GitHub in the command, and push the commit there first:"));
@@ -173,7 +173,7 @@ impl App {
             copy_line(ui, &choose, &choose);
             ui.label(dim("The daemon must be running. If it is not, git says that it cannot connect, and nothing is sent anywhere."));
             ui.label(dim("Not there: releases, projects, milestones and comments on single lines. gh says so, and nothing is sent to GitHub. Links that gh prints do not open in a browser. Other machines cannot reach local repositories."));
-            ui.label(dim("To delete one that was made here, delete its folder. Open folder shows where it is. Remove from list only takes it off the list."));
+            ui.label(dim("Remove from list deletes nothing. Add the project or the folder again to get it back with its issues. To delete one for good, delete its folder too. Open folder shows where it is."));
         });
     }
 

@@ -25,6 +25,8 @@ pub enum Command {
     Workflows { repo: String, on: bool },
     /// What one workflow of a repository may do.
     Workflow { repo: String, how: FlowChange },
+    /// Find out which workflows GitHub runs.
+    AskGithub(String),
     StopRun(u64),
     /// Play everything that happened in a local repository back to GitHub.
     PushAll { repo: String, how: PushAll },
@@ -59,6 +61,7 @@ impl Client {
             Command::Forget(name) => self.post(&format!("/local/{}/forget", plain(&name)?), None),
             Command::Workflows { repo, on } => self.post(&format!("/local/{}/workflows/{}", plain(&repo)?, if on { "on" } else { "off" }), None),
             Command::Workflow { repo, how } => self.post(&format!("/local/{}/workflow", plain(&repo)?), serde_json::to_string(&how).ok()),
+            Command::AskGithub(repo) => self.post(&format!("/local/{}/workflows/github", plain(&repo)?), None),
             Command::StopRun(id) => self.post(&format!("/run/{id}/cancel"), None),
             Command::PushAll { repo, how } => self.post(&format!("/local/{}/push-all", plain(&repo)?), serde_json::to_string(&how).ok()),
             Command::RouteGh(on) => {

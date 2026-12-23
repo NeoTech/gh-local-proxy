@@ -133,6 +133,7 @@ impl Daemon {
             // Never the developer's own gh settings.
             .env("GH_TOKEN", "not-a-real-token")
             .env("GH_CONFIG_DIR", home.join("gh"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
             .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GH_LOCAL_PROXY_GIT_UPSTREAM", home.join("hub").to_string_lossy().replace('\\', "/"))
@@ -395,7 +396,7 @@ impl<'a> Work<'a> {
 
     fn proxyd(&self, what: &str) {
         let mut c = program(proxyd());
-        c.arg(what).env("GH_LOCAL_PROXY_HOME", &self.0.home).env("GH_CONFIG_DIR", self.0.home.join("gh"));
+        c.arg(what).env("GH_LOCAL_PROXY_HOME", &self.0.home).env("GH_CONFIG_DIR", self.0.home.join("gh")).env("XDG_CACHE_HOME", self.0.home.join("cache"));
         assert!(c.env("GIT_CONFIG_GLOBAL", self.0.home.join("gitconfig")).status().unwrap().success());
     }
 
@@ -720,7 +721,7 @@ impl<'a> Gh<'a> {
         let home = &self.0.0.home;
         let mut c = program("gh");
         c.args(args).current_dir(home.join("project")).stdin(Stdio::null());
-        c.env("GH_CONFIG_DIR", home.join("gh")).env("GIT_CONFIG_GLOBAL", home.join("gitconfig")).env("GIT_CONFIG_NOSYSTEM", "1");
+        c.env("GH_CONFIG_DIR", home.join("gh")).env("XDG_CACHE_HOME", home.join("cache")).env("GIT_CONFIG_GLOBAL", home.join("gitconfig")).env("GIT_CONFIG_NOSYSTEM", "1");
         c.env("GH_TOKEN", "not-a-real-token").env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env_remove("GH_REPO");
         let out = c.output().expect("these tests need gh");
         (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim().to_owned())
@@ -872,6 +873,7 @@ fn issues_survive_a_restart_and_general_questions_go_to_github() {
         .env("GH_LOCAL_PROXY_CONTROL_PORT", port)
         .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
         .env("GH_CONFIG_DIR", d.home.join("gh"))
+        .env("XDG_CACHE_HOME", d.home.join("cache"))
         .env("GIT_CONFIG_GLOBAL", d.home.join("gitconfig"))
         .stdout(Stdio::null())
         .spawn()
@@ -1081,6 +1083,7 @@ jobs:
         .env("GH_LOCAL_PROXY_CONTROL_PORT", d.control.port.to_string())
         .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
         .env("GH_CONFIG_DIR", d.home.join("gh"))
+        .env("XDG_CACHE_HOME", d.home.join("cache"))
         .env("GIT_CONFIG_GLOBAL", d.home.join("gitconfig"))
         .stdout(Stdio::null())
         .spawn()
@@ -1223,7 +1226,14 @@ fn new_repositories_go_to_the_chosen_folder() {
     assert!(d.ask("POST /local/new", "").1.contains("cannot be found"));
     std::fs::rename(d.home.join("away"), &spot).unwrap();
     assert!(!d.state().local.iter().any(|r| r.missing));
-    assert_eq!(d.ask("POST /local/new/forget", "").0, 400);
+    // Off the list, but nothing is deleted and nobody else gets the name.
+    assert_eq!(d.ask("POST /local/new/forget", "").0, 200);
+    again(&mut d);
+    assert!(spot.join("New.git/HEAD").exists() && !d.state().local.iter().any(|r| r.name == "New"));
+    assert!(d.ask("POST /local/new", "").1.contains("removed from the list"));
+    let add = |p: &std::path::Path| d.ask("POST /adopt", &serde_json::json!({ "path": p, "name": "other" }).to_string());
+    assert_eq!(add(&spot.join("New.git")), (200, "New".into()));
+    assert_eq!(d.state().local.iter().find(|r| r.name == "New").unwrap().items.len(), 1);
     std::fs::rename(&spot, d.home.join("away")).unwrap();
     assert_eq!(d.ask("POST /local/new/forget", "").0, 200);
     assert_eq!(d.ask("POST /local/new", "").0, 200);
@@ -1240,6 +1250,7 @@ fn again(d: &mut Daemon) {
         .env("GH_LOCAL_PROXY_CONTROL_PORT", d.control.port.to_string())
         .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
         .env("GH_CONFIG_DIR", d.home.join("gh"))
+        .env("XDG_CACHE_HOME", d.home.join("cache"))
         .env("GIT_CONFIG_GLOBAL", d.home.join("gitconfig"))
         .stdout(Stdio::null())
         .spawn()
@@ -1297,6 +1308,12 @@ fn existing_projects_can_be_added() {
     assert_eq!(add(d.home.join("hubby"), "").1, "hubby");
     assert_eq!(w.at("hubby", &["config", "remote.origin.url"]), "https://github.com/o/r.git");
     assert_eq!(w.at("hubby", &["config", "remote.local.url"]), "https://github.com/local.pc/hubby.git");
+
+    // Off the list and back again, from the project and in the usual folder.
+    assert_eq!(d.ask("POST /local/hubby/forget", "").0, 200);
+    assert!(d.home.join("repos/hubby.git/HEAD").exists() && !d.state().local.iter().any(|r| r.name == "hubby"));
+    assert_eq!(add(d.home.join("hubby"), "").1, "hubby");
+    assert!(d.state().local.iter().any(|r| r.name == "hubby" && r.project.is_some()));
 
     // A bare one stays where it is, and can be let go.
     w.at("", &["clone", "-q", "--bare", "project", "Shared.git"]);
@@ -1743,4 +1760,64 @@ fn single_workflows_can_be_off_or_use_the_login() {
     g.push("Quiet");
     assert_eq!(g.runs().len(), before);
     assert_eq!(d.ask("POST /local/w/workflow", r#"{"file":"nope.yml","on":true}"#).0, 400);
+}
+
+/// As if it had been sent there.
+fn set_upstream(d: &Daemon, repo: &str, to: &str) {
+    let db = rusqlite::Connection::open(d.home.join("local.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(db.execute("UPDATE repo SET json = json_set(json, '$.upstream', ?2) WHERE name = ?1", [repo, to]).unwrap(), 1);
+}
+
+#[test]
+fn a_workflow_can_be_switched_on_github() {
+    let off = Arc::new(AtomicUsize::new(0));
+    let (url, seen) = github({
+        let off = off.clone();
+        move |first, _, _| {
+            let list = |state: &str| format!(r#"{{"workflows":[{{"path":".github/workflows/w.yml","state":"{state}"}}]}}"#).into_bytes();
+            match first.split(' ').take(2).collect::<Vec<_>>()[..] {
+                ["GET", p] if p.starts_with("/repos/me/app/actions/workflows?") => (200, String::new(), list(if off.load(Ordering::SeqCst) == 1 { "disabled_manually" } else { "active" })),
+                ["PUT", "/repos/me/app/actions/workflows/w.yml/disable"] => {
+                    off.store(1, Ordering::SeqCst);
+                    (204, String::new(), vec![])
+                }
+                _ => (403, String::new(), br#"{"message":"No rights"}"#.to_vec()),
+            }
+        }
+    });
+    // Other changes wait for approval, this one is approved by the click.
+    let d = Daemon::start("flowthere", &url, |s| s.hold_writes = true);
+    let g = Gh::new(&d, Default::default());
+    g.with_flow(true, "on: push\njobs: {a: {runs-on: x, steps: [{run: 'true'}]}}");
+    let settled = || {
+        let begun = Instant::now();
+        loop {
+            let r = d.state().local[0].clone();
+            if !r.flows_asking {
+                return r;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(60), "{r:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // It is not on GitHub at first, so nobody is asked.
+    assert_eq!(d.ask("POST /local/w/workflows/github", "").0, 200);
+    assert_eq!(settled().flows[0].github, None);
+    assert_eq!(d.ask("POST /local/w/workflow", r#"{"file":"w.yml","github":false}"#).0, 400);
+    let asked = || seen.lock().unwrap().iter().filter(|(l, _)| l.contains("/actions/workflows")).count();
+    assert_eq!(asked(), 0);
+
+    set_upstream(&d, "w", "me/app");
+    d.ask("POST /local/w/workflows/github", "");
+    assert_eq!(settled().flows[0].github, Some(true));
+    assert_eq!(d.ask("POST /local/w/workflow", r#"{"file":"w.yml","github":false}"#).0, 200);
+    let r = settled();
+    assert_eq!((r.flows[0].github, r.flows[0].on, r.flows_error), (Some(false), true, None));
+    d.ask("POST /local/w/workflows/github", "");
+    assert_eq!(settled().flows[0].github, Some(false));
+    // A refusal is told, and nothing is shown that is not so.
+    assert_eq!(d.ask("POST /local/w/workflow", r#"{"file":"w.yml","github":true}"#).0, 200);
+    let r = settled();
+    assert!(r.flows[0].github == Some(false) && r.flows_error.as_ref().is_some_and(|e| e.contains("No rights")), "{r:?}");
 }

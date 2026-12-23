@@ -9,12 +9,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-/// Repositories that are not in the usual folder, by name in lower case.
+/// Repositories that are not in the usual folder or were taken off the list, by
+/// name in lower case.
 #[derive(Clone, Serialize, Deserialize)]
 struct Place {
     name: String,
     path: PathBuf,
     in_place: bool,
+    /// Taken off the list. Remembered as long as its folder is there, because
+    /// its issues are kept under this name.
+    #[serde(default)]
+    removed: bool,
 }
 
 static PLACES: RwLock<BTreeMap<String, Place>> = RwLock::new(BTreeMap::new());
@@ -37,7 +42,13 @@ fn set_place(home: &Path, name: &str, new: Option<Place>) -> Result<(), String> 
 }
 
 pub fn dir(home: &Path, name: &str) -> PathBuf {
-    place(name).map_or_else(|| home.join("repos").join(format!("{}.git", name.to_ascii_lowercase())), |p| p.path)
+    let file = format!("{}.git", name.to_ascii_lowercase());
+    match place(name) {
+        // A folder that is never there, so that nobody reaches the real one.
+        Some(p) if p.removed => home.join("repos/.removed").join(file),
+        Some(p) => p.path,
+        None => home.join("repos").join(file),
+    }
 }
 
 /// Where new repositories go.
@@ -58,6 +69,7 @@ pub async fn open(state: &Arc<State>) -> Result<(), String> {
     let stem = |p: PathBuf| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let mut names: Vec<String> = found.filter(|e| e.path().join("HEAD").exists()).map(|e| stem(e.path())).collect();
     names.extend(PLACES.read().unwrap().keys().cloned());
+    names.retain(|n| !place(n).is_some_and(|p| p.removed));
     for name in names {
         look(state, &name).await;
         // From here on, changes count.
@@ -96,8 +108,9 @@ pub async fn create(state: &State, name: &str) -> Result<(), String> {
     run(git().args(["init", "-q", "--bare", "--initial-branch=main"]).arg(&dir)).await?;
     // Folders are in lower case, so the name as typed is kept here.
     run(git().args(at(&dir)).args(["config", "glp.name", name])).await?;
-    if !usual {
-        set_place(&state.home, name, Some(Place { name: name.into(), path: dir.clone(), in_place: false }))?;
+    let spot = Place { name: name.into(), path: dir.clone(), in_place: false, removed: false };
+    if !usual || place(name).is_some() {
+        set_place(&state.home, name, (!usual).then_some(spot))?;
     }
     let new = LocalRepo { name: name.into(), path: dir.display().to_string(), ..Default::default() };
     state.local.lock().unwrap().insert(name.to_ascii_lowercase(), new);
@@ -110,6 +123,11 @@ fn check_name(state: &State, name: &str) -> Result<(), String> {
         return Err("Use letters, digits, dots, dashes and underscores for the name.".into());
     }
     match (dir(&state.home, name), place(name)) {
+        (_, Some(p)) if p.removed && p.path.exists() => Err(format!(
+            "{LOCAL_OWNER}/{name} was removed from the list, and its issues are kept. Take another name, or add {} to get it back.",
+            p.path.display()
+        )),
+        (_, Some(p)) if p.removed => Ok(()),
         (d, _) if d.exists() => Err(format!("{LOCAL_OWNER}/{name} already exists.")),
         (d, Some(_)) => Err(format!("{LOCAL_OWNER}/{name} belongs to {}, which cannot be found now. Remove it from the list first.", d.display())),
         _ => Ok(()),
@@ -150,10 +168,14 @@ pub async fn adopt(state: &Arc<State>, path: &str, name: &str) -> Result<String,
     if let Some(r) = known.iter().find(|r| real(Path::new(&r.path)).is_some_and(|p| Some(p) == real(&top))) {
         return Err(format!("This folder already is {LOCAL_OWNER}/{}.", r.name));
     }
+    let removed: Vec<Place> = PLACES.read().unwrap().values().filter(|p| p.removed && p.path.exists()).cloned().collect();
     if bare == "true" {
+        if let Some(p) = removed.into_iter().find(|p| real(&p.path) == real(&top)) {
+            return back(state, p).await;
+        }
         check_name(state, &name)?;
         ask(&top, &["config", "glp.name", &name]).await?;
-        set_place(&state.home, &name, Some(Place { name: name.clone(), path: top, in_place: true }))?;
+        set_place(&state.home, &name, Some(Place { name: name.clone(), path: top, in_place: true, removed: false }))?;
         look(state, &name).await;
         crate::runs::settle(state, &name, true).await;
         route(state).await?;
@@ -162,11 +184,15 @@ pub async fn adopt(state: &Arc<State>, path: &str, name: &str) -> Result<String,
 
     let remotes = ask(&top, &["remote", "-v"]).await?;
     // Set up by hand before: then only the folder is new to us.
-    let linked = known.iter().find(|r| {
-        let ours = format!("{LOCAL_OWNER}/{}", r.name).to_lowercase();
+    let points = |name: &str| {
+        let ours = format!("{LOCAL_OWNER}/{name}").to_lowercase();
         remotes.split_whitespace().any(|w| w.trim_end_matches(".git").to_lowercase().ends_with(&ours))
-    });
-    if let Some(r) = linked {
+    };
+    if let Some(p) = removed.into_iter().find(|p| points(&p.name)) {
+        ask(&p.path, &["config", "glp.project", &top.to_string_lossy()]).await?;
+        return back(state, p).await;
+    }
+    if let Some(r) = known.iter().find(|r| points(&r.name)) {
         ask(&dir(&state.home, &r.name), &["config", "glp.project", &top.to_string_lossy()]).await?;
         look(state, &r.name).await;
         return Ok(r.name.clone());
@@ -219,15 +245,31 @@ pub async fn adopt(state: &Arc<State>, path: &str, name: &str) -> Result<String,
     Ok(name)
 }
 
+/// Puts a repository on the list again, with the issues it had.
+async fn back(state: &Arc<State>, p: Place) -> Result<String, String> {
+    let name = p.name.clone();
+    set_place(&state.home, &name, Some(Place { removed: false, ..p }))?;
+    look(state, &name).await;
+    crate::runs::settle(state, &name, true).await;
+    route(state).await?;
+    watch(state).await;
+    Ok(name)
+}
+
 /// Takes a repository off the list. Its folder stays as it is.
 pub fn forget(state: &State, name: &str) -> Result<(), String> {
-    let gone = !dir(&state.home, name).exists();
-    if !place(name).is_some_and(|p| p.in_place || gone) {
-        return Err("This repository was made here. Delete its folder to remove it.".into());
+    let key = name.to_ascii_lowercase();
+    let known = state.local.lock().unwrap().get(&key).cloned().ok_or(format!("There is no local repository {name}."))?;
+    if state.plays.lock().unwrap().get(&key).is_some_and(|p| p.running) {
+        return Err("It is being sent to GitHub now. Wait until that is done.".into());
     }
-    set_place(&state.home, name, None)?;
-    state.local.lock().unwrap().remove(&name.to_ascii_lowercase());
-    state.refs.lock().unwrap().remove(&name.to_ascii_lowercase());
+    let open: Vec<u64> = state.forge().runs(name).unwrap_or_default().iter().filter(|r| !r.done()).map(|r| r.id).collect();
+    open.into_iter().for_each(|id| crate::runner::cancel(state, id));
+    let gone = Place { name: known.name, path: dir(&state.home, name), in_place: known.in_place, removed: true };
+    set_place(&state.home, name, Some(gone))?;
+    state.local.lock().unwrap().remove(&key);
+    state.refs.lock().unwrap().remove(&key);
+    state.there.lock().unwrap().remove(&key);
     Ok(())
 }
 
@@ -278,7 +320,7 @@ pub async fn look(state: &State, name: &str) {
     let folder = name.to_ascii_lowercase();
     let (dir, spot) = (&dir(&state.home, name), place(name));
     if !dir.exists() {
-        if let Some(p) = spot {
+        if let Some(p) = spot.filter(|p| !p.removed) {
             let gone = LocalRepo { name: p.name, path: p.path.display().to_string(), in_place: p.in_place, missing: true, ..Default::default() };
             state.local.lock().unwrap().insert(folder, gone);
         }
@@ -308,7 +350,7 @@ pub async fn look(state: &State, name: &str) {
         eprintln!("{folder}: {}", e.text);
     }
     let flows = forge.repo(&folder).map(|r| crate::runs::flows(&forge, &r)).unwrap_or_default();
-    let repo = LocalRepo {
+    let mut repo = LocalRepo {
         items: forge.summary(&folder),
         outbox: {
             let (upstream, public) = forge.repo(&folder).map(|r| (r.upstream, r.visibility == "PUBLIC")).unwrap_or_default();
@@ -328,6 +370,7 @@ pub async fn look(state: &State, name: &str) {
         in_place: spot.is_some_and(|p| p.in_place),
         ..Default::default()
     };
+    crate::there::put(state, &mut repo);
     let mut all = state.local.lock().unwrap();
     // What was seen in the project stays until it is looked at again.
     let project = project.map(|path| match all.get(&folder).and_then(|r| r.project.clone()) {

@@ -28,6 +28,11 @@ pub struct State {
     pub pushes: Mutex<HashMap<String, Delivery>>,
     /// Local repositories on their way to GitHub.
     pub plays: Mutex<HashMap<String, crate::play::Playback>>,
+    /// Shown by our own requests that the person approved already.
+    pub passes: Mutex<crate::there::Passes>,
+    /// What GitHub runs, by the local repository.
+    pub there: Mutex<HashMap<String, crate::there::There>>,
+    pub there_turn: tokio::sync::Mutex<()>,
     /// Pushes that wait to be sent to GitHub.
     pub queue: Mutex<crate::queue::Queue>,
     pub mirrors: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -148,6 +153,9 @@ impl State {
             stop: Notify::new(),
             pushes: Default::default(),
             plays: Default::default(),
+            passes: Default::default(),
+            there: Default::default(),
+            there_turn: Default::default(),
             queue: Mutex::new(queue),
             mirrors: Default::default(),
             local: Default::default(),
@@ -260,6 +268,7 @@ impl State {
         let log = self.log();
         Snapshot {
             version: env!("CARGO_PKG_VERSION").into(),
+            build: glp_core::Build::this(),
             started: self.started,
             rev: log.rev,
             listening: log.listening.clone(),

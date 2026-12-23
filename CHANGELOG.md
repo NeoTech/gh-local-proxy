@@ -1,5 +1,17 @@
 # Changes
 
+## 0.4.0
+
+- **Choose where each workflow runs**: on this PC, on GitHub, on both or on
+  neither. Two switches per workflow under *Local repositories*, or
+  `glp repo workflows NAME off --file build.yml --github`.
+- **Remove from list** works for every local repository, and deletes nothing. Add
+  the project again and it is back with its issues.
+- The app shows at the bottom left which build it is: version, commit and when it
+  was built. `glp --version` and `glp status` tell the commit too.
+
+Needs `git` and `gh`, and 64-bit Windows or 64-bit Linux with glibc 2.35 or newer.
+
 ## 0.3.0
 
 - **Look into a workflow run.** Click a run in the app to see its jobs, steps and

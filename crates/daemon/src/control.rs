@@ -140,6 +140,15 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Response<Body> {
             }
             Err(e) => reply(StatusCode::BAD_REQUEST, e),
         },
+        // What GitHub says about them comes later.
+        ("POST", ["local", name, "workflows", "github"]) => match crate::there::ask(&state, name, None) {
+            Ok(()) => {
+                // Who asks next has to see that it goes on.
+                crate::local::look(&state, name).await;
+                ok()
+            }
+            Err(e) => reply(StatusCode::BAD_REQUEST, e),
+        },
         ("POST", ["local", name, "workflow"]) => {
             let Ok(body) = Limited::new(req.into_body(), 64 << 10).collect().await else {
                 return reply(StatusCode::BAD_REQUEST, "Unreadable".into());

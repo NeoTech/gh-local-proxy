@@ -44,14 +44,6 @@ pub fn step(app: &mut App, ctx: &egui::Context) {
     if tab == Tab::Traffic && app.traffic.selected.is_none() {
         app.traffic.selected = app.model.items.values().rev().find(|e| e.operation.is_some()).map(|e| e.id);
     }
-    // The newest one with the questions before it goes to GitHub.
-    let repos = app.model.state.iter().flat_map(|s| &s.local).filter(|r| r.outbox.count > 0);
-    if let Some(r) = repos.max_by(|a, b| a.updated.total_cmp(&b.updated)).filter(|_| tab == Tab::Local && !last) {
-        app.sending = Some((r.name.clone(), glp_core::PushAll { to: Some(r.name.clone()), public: Some(false), ..Default::default() }));
-    }
-    if last {
-        app.sending = None;
-    }
     let shots = app.shots();
     let begun = *shots.begun.get_or_insert_with(Instant::now);
     if !shots.asked && begun.elapsed() > Duration::from_millis(1500) {

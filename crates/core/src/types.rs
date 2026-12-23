@@ -216,6 +216,8 @@ pub struct RepoView {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub version: String,
+    #[serde(default)]
+    pub build: Build,
     pub started: f64,
     pub rev: u64,
     pub listening: String,
@@ -307,6 +309,10 @@ pub struct LocalRepo {
     /// Its workflow files.
     #[serde(default)]
     pub flows: Vec<LocalFlow>,
+    /// GitHub is being asked about them, or told to switch one.
+    pub flows_asking: bool,
+    /// Why GitHub did not switch the last one.
+    pub flows_error: Option<String>,
     /// The project folder it was made from.
     #[serde(default)]
     pub project: Option<Project>,
@@ -389,6 +395,8 @@ pub struct LocalFlow {
     pub on: bool,
     /// Its gh may act on GitHub as the person who is signed in.
     pub login: bool,
+    /// Whether GitHub runs it too. None if it is not there, or nobody asked yet.
+    pub github: Option<bool>,
 }
 
 /// Changes what a workflow may do. What is not given stays.
@@ -399,6 +407,8 @@ pub struct FlowChange {
     pub file: String,
     pub on: Option<bool>,
     pub login: Option<bool>,
+    /// Whether GitHub runs it. Happens afterwards, see `LocalRepo::flows_asking`.
+    pub github: Option<bool>,
 }
 
 /// A look into a run, with the end of one step's log.
@@ -469,4 +479,23 @@ pub struct Control {
     pub port: u16,
     pub token: String,
     pub pid: u32,
+}
+
+/// The version with the commit, for the command line.
+pub const VERSION: &str = env!("GLP_VERSION");
+
+/// Tells one build of a version from another.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Build {
+    /// Short, with a plus when there were changes that are in no commit.
+    /// Empty when it was not built from a repository.
+    pub commit: String,
+    pub at: f64,
+}
+
+impl Build {
+    /// The one this program is of.
+    pub fn this() -> Self {
+        Self { commit: env!("GLP_COMMIT").into(), at: env!("GLP_BUILT").parse().unwrap_or(0.0) }
+    }
 }
