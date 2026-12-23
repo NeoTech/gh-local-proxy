@@ -1,5 +1,22 @@
 # Changes
 
+## 0.2.0
+
+- **Pushes no longer wait.** `git push` is done at once. The push is kept on this
+  computer, and you send it to GitHub when you want, also after a restart.
+- **Work locally, push all later.** With *Work locally* on, `gh repo create`
+  makes the repository on this computer. Commits, issues, pull requests, comments
+  and merges are recorded, and *Push all* plays them back to GitHub in order. It
+  makes the repository there if there is none, and goes on where it stopped.
+- **Command line.** `glp` does what the app does, for scripts and for computers
+  without a screen.
+- **Linux.** The daemon and `glp` run on 64-bit Linux. The app is for Windows.
+- The push guide has a test that sends nothing, and shows when git came by. It
+  used to say "Nothing seen yet" until the first push with new commits.
+- Pushes and local repositories work with git's `safe.bareRepository=explicit`.
+
+Needs `git` and `gh`, and 64-bit Windows or 64-bit Linux with glibc 2.35 or newer.
+
 ## 0.1.0
 
 First release.

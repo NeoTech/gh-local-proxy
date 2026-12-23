@@ -1,7 +1,7 @@
 //! Step-by-step setups, filled in with this computer's real addresses.
 
 use crate::app::{App, Tab};
-use crate::link::Ask;
+use crate::link::{Ask, Command};
 use crate::theme::*;
 use crate::widgets::*;
 use eframe::egui::{self, Align, Color32, Layout, RichText, Ui};
@@ -46,6 +46,7 @@ impl App {
                 self.guide_gh(ui);
                 self.guide_pushes(ui, &set);
                 self.guide_local(ui, &s);
+                self.guide_later(ui, &s);
                 self.guide_network(ui, &s, &set);
             });
             guide(ui, "Undo everything", "For when gh or git cannot connect, or before you remove this app.", ("", DIM), false, false, |ui| {
@@ -73,7 +74,7 @@ impl App {
             step(ui, 1, "Turn it on. This sets http_unix_socket in gh's own settings.");
             let name = if on { "Send gh straight to GitHub" } else { "Send gh through the proxy" };
             if ui.button(name).clicked() {
-                self.asks.push(Ask::Route(!on));
+                self.asks.push(Ask::Do(Command::RouteGh(!on)));
             }
             step(ui, 2, "Try it in a terminal.");
             copy_line(ui, "gh api rate_limit", "gh api rate_limit");
@@ -83,18 +84,27 @@ impl App {
 
     fn guide_pushes(&mut self, ui: &mut Ui, set: &Settings) {
         let on = self.model.git_port == Some(set.port);
-        guide(ui, "git push on this PC", "See the commits and the diff before they reach GitHub. Repositories keep their origin, and fetching and pulling go straight to GitHub.", onoff(on), true, false, |ui| {
+        guide(ui, "git push on this PC", "Push as usual, look at it here, and send it to GitHub when you want. Repositories keep their origin, and fetching and pulling go straight to GitHub.", onoff(on), true, false, |ui| {
             step(ui, 1, "Turn it on. This redirects pushes to github.com in git's global settings, for SSH and HTTPS alike.");
             let name = if on { "Send pushes straight to GitHub" } else { "Send pushes through the proxy" };
             if ui.button(name).clicked() {
-                self.route_git(!on, set);
+                self.route_git(!on);
             }
             step(ui, 2, "Check it inside a repository. The address starts with this when it is on:");
             ui.label(mono(format!("http://127.0.0.1:{}/git/", set.port)).color(BLUE));
             let check = "git remote get-url --push origin";
             copy_line(ui, check, check);
-            step(ui, 3, "Push as usual. git waits in the terminal until you approve under Held changes. The first push from a repository takes longer, because a copy is fetched.");
-            ui.label(dim(self.last(true)));
+            ui.label(dim("This only reads git's settings, so the proxy does not notice it."));
+            step(ui, 3, "Test the whole way to GitHub. This sends no commits.");
+            let test = "git push --dry-run origin HEAD";
+            copy_line(ui, test, test);
+            self.push_contact(ui);
+            step(ui, 4, "Push as usual. git is done at once and says that the push is not on GitHub yet. Send it under Held changes, also after a restart.");
+            if self.model.items.values().any(|e| e.method == "PUSH" && e.host.ends_with("github.com")) {
+                ui.label(dim(self.last(true)));
+            }
+            ui.label(dim("Until then, nobody else sees the commits, checks on GitHub do not start, and gh cannot open a pull request for a new branch. git itself believes that they are on GitHub until the next git fetch."));
+            ui.label(dim("Pushing the same branch again replaces what waits. Once a repository was pushed through here, pushing also works without internet."));
             ui.add_space(4.0);
             ui.label("If it does not work");
             ui.label(dim("The address is still github.com: the repository has its own push address. Remove it with this, if you do not need it."));
@@ -107,6 +117,17 @@ impl App {
             let lfs = "git config lfs.url https://github.com/OWNER/NAME.git/info/lfs";
             copy_line(ui, lfs, lfs);
         });
+    }
+
+    fn push_contact(&self, ui: &mut Ui) {
+        let Some(c) = self.model.state.as_ref().and_then(|s| s.push_contact.as_ref()) else {
+            ui.label(dim("git has not come by since the daemon started."));
+            return;
+        };
+        match &c.error {
+            None => ui.label(RichText::new(format!("It works. git asked about {} {}, and GitHub answered.", c.repo, ago(c.at))).color(GREEN)),
+            Some(e) => ui.label(RichText::new(format!("git came by for {} {}, but GitHub could not be reached: {e}", c.repo, ago(c.at))).color(AMBER)),
+        };
     }
 
     fn guide_local(&mut self, ui: &mut Ui, s: &Snapshot) {
@@ -136,13 +157,45 @@ impl App {
             copy_line(ui, "gh run list", "gh run list");
             copy_line(ui, "gh pr checks", "gh pr checks");
             ui.label(dim("Jobs for ubuntu and macos run here too, in the bash that comes with Git. Setup actions use the version installed on this PC. Other marketplace actions, containers and secrets do not work."));
-            step(ui, 5, "Work as usual. Pushes to local repositories do not wait for approval, but you see them under Traffic.");
+            step(ui, 5, "Work as usual. Nothing goes to GitHub until you press Push all under Local repositories.");
             ui.label(dim("The address says github.com so that gh recognises it. git sends it to this PC, and GitHub allows no owner name with a dot, so it cannot be mistaken for a real one."));
             ui.add_space(4.0);
             ui.label("Good to know");
             ui.label(dim("The daemon must be running. If it is not, git says that it cannot connect, and nothing is sent anywhere."));
             ui.label(dim("Not there: releases, projects, milestones and comments on single lines. gh says so, and nothing is sent to GitHub. Links that gh prints do not open in a browser. Other machines cannot reach local repositories."));
             ui.label(dim("To delete one that was made here, delete its folder. Open folder shows where it is. Remove from list only takes it off the list."));
+        });
+    }
+
+    fn guide_later(&mut self, ui: &mut Ui, s: &Snapshot) {
+        let on = s.settings.work_locally;
+        guide(ui, "Work locally, push all later", "gh repo create makes the repository on this PC. Everything you do with it is recorded, and played back to GitHub when you want.", onoff(on), false, false, |ui| {
+            step(ui, 1, "Turn it on. From then on, new repositories land here. Those that are on GitHub already are not affected.");
+            if ui.button(if on { "Make new repositories on GitHub again" } else { "Work locally" }).clicked() {
+                self.asks.push(Ask::Do(Command::Save(Box::new(Settings { work_locally: !on, ..s.settings.clone() }))));
+            }
+            if !self.model.routed() {
+                ui.label(RichText::new("gh does not go through the proxy yet. Turn that on in the first guide.").color(AMBER));
+            }
+            step(ui, 2, "Make a repository inside a project folder, as you would on GitHub.");
+            let new = "gh repo create NAME --private --source . --push";
+            copy_line(ui, new, new);
+            step(ui, 3, "Work as usual with git and gh: commits, issues, pull requests, comments and merges. No internet is needed.");
+            step(ui, 4, "Press Push all under Local repositories. If the repository is not on GitHub, it is made. The next time, only what is new is sent.");
+            if ui.button("Open Local repositories").clicked() {
+                self.tab = Tab::Local;
+            }
+            ui.label(dim("The same in a terminal, in the folder of this app:"));
+            copy_line(ui, "glp repo push-all NAME", "glp repo push-all NAME");
+            step(ui, 5, "The project's remote stays on this PC, so you can go on like this. To work with GitHub directly instead, fill in the owner and name:");
+            let switch = "git remote set-url origin https://github.com/OWNER/NAME.git";
+            copy_line(ui, switch, switch);
+            ui.add_space(4.0);
+            ui.label("Good to know");
+            ui.label(dim("Issues can get other numbers on GitHub. Mentions like #3 are changed to match. Everything is dated the day it is sent and is in your name."));
+            ui.label(dim("Squashed and rebased pull requests arrive closed, with a comment. Approvals arrive as comments, because GitHub does not let you approve your own work."));
+            ui.label(dim("If a step fails, it stops there. Fix the cause and press Try again, or leave out that step. Nothing is sent twice."));
+            ui.label(dim("It goes one way: what others do on GitHub does not come back by itself. Their commits are never overwritten."));
         });
     }
 
@@ -191,7 +244,7 @@ impl App {
         });
     }
 
-    pub fn route_git(&mut self, on: bool, set: &Settings) {
-        self.asks.push(Ask::RouteGit(on.then(|| (set.port, set.git_key.clone()))));
+    pub fn route_git(&mut self, on: bool) {
+        self.asks.push(Ask::Do(Command::RoutePushes(on)));
     }
 }

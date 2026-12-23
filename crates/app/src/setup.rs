@@ -1,7 +1,7 @@
 //! Daemon, routing, network access and limits.
 
 use crate::app::App;
-use crate::link::Ask;
+use crate::link::{Ask, Command};
 use crate::theme::*;
 use crate::widgets::*;
 use eframe::egui::{self, Align, DragValue, Layout, RichText, Ui};
@@ -41,10 +41,10 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if off {
                         if primary(ui, "Start daemon").clicked() {
-                            self.asks.push(Ask::Start);
+                            self.asks.push(Ask::Do(Command::Start));
                         }
                     } else if danger(ui, "Stop daemon").clicked() {
-                        self.asks.push(Ask::Stop);
+                        self.asks.push(Ask::Do(Command::Stop));
                     }
                 });
             });
@@ -62,13 +62,13 @@ impl App {
             let mut on = self.model.routed();
             setting(ui, "Send gh through the proxy", "Uses gh's own http_unix_socket setting. No certificate needed.", |ui| {
                 if switch(ui, &mut on, "Send gh through the proxy").changed() {
-                    self.asks.push(Ask::Route(on));
+                    self.asks.push(Ask::Do(Command::RouteGh(on)));
                 }
             });
             let mut on = self.model.git_port == Some(set.port);
             setting(ui, "Send git pushes through the proxy", "Redirects pushes to github.com in git's global settings. Fetching and pulling are not touched.", |ui| {
                 if switch(ui, &mut on, "Send git pushes through the proxy").changed() {
-                    self.route_git(on, set);
+                    self.route_git(on);
                 }
             });
             if let Some(other) = self.model.route.as_ref().filter(|_| !self.model.routed()) {

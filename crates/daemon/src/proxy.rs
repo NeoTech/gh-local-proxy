@@ -245,6 +245,10 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
 
     let (body, mut stream) = match incoming.size_hint().exact() {
         Some(n) if n <= BUFFER => (incoming.collect().await?.to_bytes(), None),
+        // `gh api --input -` does not say how much it sends.
+        None if origin.client.is_none() && glp_core::classify::is_local(&path, b"") => {
+            (http_body_util::Limited::new(incoming, BUFFER as usize).collect().await?.to_bytes(), None)
+        }
         _ => (Bytes::new(), Some(incoming)),
     };
     let class = classify(method.as_str(), &host, &path, &body);
@@ -284,6 +288,7 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
         bytes_down: 0,
         error: None,
         batch: 0,
+        steps: Vec::new(),
     };
     let id = {
         let mut log = state.log();
@@ -298,7 +303,8 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
 
     // Local repositories are for this computer only.
     let here = origin.client.is_none();
-    let about_local = glp_core::classify::is_local(&path, &body);
+    let approved = here && crate::play::passes(&state, text(&parts.headers, crate::play::PASS));
+    let about_local = glp_core::classify::is_local(&path, &body) || (here && !approved && crate::play::lands_here(&state, method.as_str(), &path, &body));
     if about_local && !here {
         return Ok(entry.fail(StatusCode::NOT_FOUND, "local repositories can only be reached from the computer they are on."));
     }
@@ -334,7 +340,7 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
         return Ok(from_cache(c, None));
     }
 
-    if class.write && settings.hold_writes {
+    if class.write && settings.hold_writes && !approved {
         let decision = state.log().hold(id);
         entry.update(|e| e.phase = Phase::Held);
         if !decision.await.unwrap_or(false) {
@@ -350,6 +356,7 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
     let mut headers = parts.headers;
     strip_hop(&mut headers);
     headers.remove(header::HOST);
+    headers.remove(crate::play::PASS);
     let asked_etag = headers.contains_key(header::IF_NONE_MATCH) || headers.contains_key(header::IF_MODIFIED_SINCE);
     let revalidate = known.filter(|c| settings.etag_cache && !asked_etag && c.etag.is_some() && method == "GET");
     if let Some(etag) = revalidate.as_ref().and_then(|c| c.etag.as_deref()) {
@@ -479,6 +486,15 @@ pub async fn handle(state: Arc<State>, origin: Origin, req: Request<Incoming>) -
             }
         };
         let plain = unzip(&back, &data);
+        let (mut data, mut plain) = (data, plain);
+        if class.write
+            && has_errors(&plain)
+            && let Some(better) = crate::queue::explain(&state, &body, &plain)
+        {
+            back.remove(header::CONTENT_ENCODING);
+            data = better.into();
+            plain = data.clone();
+        }
         let refused = booking.finish(Some(status.as_u16()), &info, &plain);
         if refused {
             state.log().stats.limit_hits += 1;

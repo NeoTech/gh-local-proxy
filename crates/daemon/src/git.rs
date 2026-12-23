@@ -1,12 +1,13 @@
 //! Serves git. For repositories on GitHub it takes pushes only: git runs against a copy of the repository kept here, and a
-//! hook in that copy asks for approval and passes the push on to GitHub.
+//! hook in that copy tells the daemon, which keeps the push until it is sent
+//! from the app. Without that, the hook passes it on to GitHub.
 
 use crate::listen::{blank, refuse, same};
 use crate::proxy::{Body, Entry, Error, full};
-use crate::state::{State, random_token};
+use crate::state::{Delivery, State, random_token};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use glp_core::{LOCAL_OWNER, Phase, Push};
+use glp_core::{LOCAL_OWNER, Phase, Push, PushContact, now};
 use http_body_util::{BodyExt, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::{Method, Request, Response, StatusCode, header};
@@ -50,7 +51,7 @@ fn parse(home: &Path, path: &str) -> Option<(Target, String)> {
         Ok(base) => format!("{base}/{owner}/{name}.git"),
         Err(_) => upstream,
     };
-    let dir = home.join("mirrors").join(owner.to_ascii_lowercase()).join(format!("{}.git", name.to_ascii_lowercase()));
+    let dir = mirror(home, &format!("{owner}/{name}"))?;
     Some((Target { upstream, repo: format!("{owner}/{name}"), dir }, wanted.to_owned()))
 }
 
@@ -59,6 +60,16 @@ pub fn good(s: &str) -> bool {
     let stem = s.split('.').next().unwrap_or("").to_ascii_lowercase();
     let device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") || (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.as_bytes()[3].is_ascii_digit());
     !device && !s.is_empty() && s.len() <= 100 && !s.starts_with(['.', '-']) && !s.ends_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// Points git at a folder. A bare repository has to be named outright: with
+/// `safe.bareRepository=explicit` git does not use one it only finds itself in.
+pub fn at(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut out = vec!["-C".into(), dir.into()];
+    if dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.file_name().is_some_and(|n| n != ".git") {
+        out.push("--git-dir=.".into());
+    }
+    out
 }
 
 pub fn git() -> Command {
@@ -88,22 +99,23 @@ pub async fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
 }
 
 /// Makes the copy the same as GitHub. The first time it fetches everything.
-async fn refresh(state: &State, target: &Target) -> Result<(), String> {
-    let lock = {
-        let mut all = state.mirrors.lock().unwrap();
-        all.entry(target.repo.to_ascii_lowercase()).or_default().clone()
-    };
-    let _one = lock.lock().await;
+pub async fn refresh(state: &State, target: &Target) -> Result<(), String> {
+    let _one = state.mirror(&target.repo).lock_owned().await;
     if !target.dir.join("HEAD").exists() {
         std::fs::create_dir_all(&target.dir).map_err(|e| e.to_string())?;
         run(git().args(["init", "-q", "--bare"]).arg(&target.dir)).await?;
     }
     let mut cmd = git();
-    cmd.arg("-C").arg(&target.dir).args(direct(&target.upstream));
+    cmd.args(at(&target.dir)).args(direct(&target.upstream));
     cmd.args(["fetch", "-q", "--prune", "--no-write-fetch-head", &target.upstream]);
     cmd.args(["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]);
-    run(&mut cmd).await.map(drop)
+    run(&mut cmd).await?;
+    let _ = std::fs::write(target.dir.join(FETCHED), "");
+    Ok(())
 }
+
+/// Marks a copy that was complete once, so that it can do without GitHub.
+const FETCHED: &str = "glp-fetched";
 
 fn packet(text: &str) -> String {
     format!("{:04x}{text}", text.len() + 4)
@@ -161,9 +173,19 @@ pub async fn handle(state: Arc<State>, req: Request<Incoming>) -> Response<Body>
     };
     if req.method() == Method::GET {
         let protocol = protocol(&req);
+        let mut unreachable = None;
+        if !local {
+            unreachable = refresh(&state, &target).await.err();
+            let contact = PushContact { repo: target.repo.clone(), at: now(), error: unreachable.clone() };
+            *state.push_contact.lock().unwrap() = Some(contact);
+            // What is kept here needs no GitHub now.
+            if state.settings.borrow().hold_pushes && target.dir.join(FETCHED).exists() {
+                unreachable = None;
+            }
+        }
         let list = async {
-            if !local {
-                refresh(&state, &target).await?;
+            if let Some(e) = unreachable {
+                return Err(e);
             }
             let mut cmd = git();
             cmd.envs(protocol.iter().map(|p| ("GIT_PROTOCOL", p)));
@@ -171,7 +193,8 @@ pub async fn handle(state: Arc<State>, req: Request<Incoming>) -> Response<Body>
             run(cmd.args([service, "--stateless-rpc", "--http-backend-info-refs"]).arg(&target.dir)).await
         };
         let mut body = format!("{}0000", packet(&format!("# service=git-{service}\n"))).into_bytes();
-        match list.await {
+        let list = list.await;
+        match list {
             Ok(refs) => body.extend(refs),
             // Git prints this as "remote error".
             Err(e) if local => body.extend(packet(&format!("ERR GH Local Proxy: {e}")).bytes()),
@@ -187,7 +210,7 @@ pub async fn handle(state: Arc<State>, req: Request<Incoming>) -> Response<Body>
 }
 
 /// What GitHub allows as well: partial clones, and fetching any commit.
-const READING: &[&str] = &["-c", "uploadpack.allowFilter=true", "-c", "uploadpack.allowAnySHA1InWant=true"];
+const READING: &[&str] = &["-c", "transfer.hideRefs=refs/glp", "-c", "uploadpack.allowFilter=true", "-c", "uploadpack.allowAnySHA1InWant=true"];
 
 /// Which version of git's protocol the client speaks, such as "version=2".
 fn protocol(req: &Request<Incoming>) -> Option<String> {
@@ -230,18 +253,34 @@ async fn read_some(from: &mut tokio::process::ChildStdout) -> Result<Option<Byte
     Ok((n > 0).then(|| buffer.into()))
 }
 
-/// Open as long as git is connected. When git goes away, a waiting approval must
-/// not go through any more.
+/// Open as long as git is connected.
 struct Ticket {
     state: Arc<State>,
     name: String,
+    /// Nobody else may touch the copy until the push is put aside.
+    lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Ticket {
+    async fn settle(&mut self) {
+        let done = self.state.pushes.lock().unwrap().get_mut(&self.name).and_then(|d| d.waiting.take());
+        if let Some(w) = done {
+            crate::queue::keep(&self.state, w).await;
+        }
+    }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        let entry = self.state.pushes.lock().unwrap().remove(&self.name);
-        if let Some(Some(id)) = entry {
-            self.state.log().unhold(id);
+        let left = self.state.pushes.lock().unwrap().remove(&self.name);
+        // Git hung up at the last moment. It may have said already that all is well.
+        if let Some(w) = left.and_then(|d| d.waiting) {
+            let (state, lock) = (self.state.clone(), self.lock.take());
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                crate::queue::keep(&state, w).await;
+                drop(lock);
+            });
         }
     }
 }
@@ -250,9 +289,16 @@ async fn receive(state: Arc<State>, target: Target, req: Request<Incoming>) -> R
     let hooks = state.home.join("hooks");
     std::fs::create_dir_all(&hooks).map_err(|e| e.to_string())?;
     std::fs::write(hooks.join("pre-receive"), "#!/bin/sh\nexec \"$GLP_EXE\" hook\n").map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(hooks.join("pre-receive"), std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
 
-    let ticket = Ticket { state: state.clone(), name: random_token() };
-    state.pushes.lock().unwrap().insert(ticket.name.clone(), None);
+    let hold = !target.upstream.is_empty() && state.settings.borrow().hold_pushes;
+    let lock = if hold { Some(state.mirror(&target.repo).lock_owned().await) } else { None };
+    let ticket = Ticket { state: state.clone(), name: random_token(), lock };
+    state.pushes.lock().unwrap().insert(ticket.name.clone(), Delivery { hold, waiting: None });
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = git();
     cmd.arg("-c").arg(format!("core.hooksPath={}", hooks.display()));
@@ -285,12 +331,15 @@ async fn receive(state: Arc<State>, target: Target, req: Request<Incoming>) -> R
         }
     });
     type Held = (tokio::process::ChildStdout, Child, Ticket);
-    let next = move |(mut stdout, mut child, ticket): Held| {
+    let next = move |(mut stdout, mut child, mut ticket): Held| {
         let local = local.clone();
         async move {
             let data = read_some(&mut stdout).await?;
-            if let (None, Some((state, name))) = (&data, local) {
+            if data.is_none() {
                 let _ = child.wait().await;
+                ticket.settle().await;
+            }
+            if let (None, Some((state, name))) = (&data, local) {
                 crate::local::pushed(&state, &name, quiet).await;
             }
             Ok::<_, Error>(data.map(|d| (Frame::data(d), (stdout, child, ticket))))
@@ -300,44 +349,35 @@ async fn receive(state: Arc<State>, target: Target, req: Request<Incoming>) -> R
     Ok(git_reply("application/x-git-receive-pack-result", StreamBody::new(stream.into_stream()).boxed_unsync()))
 }
 
-/// Called by the hook. Returns once the push may go on.
-pub async fn decide(state: Arc<State>, push: Push) -> Result<(), String> {
-    let gone = || "the push was cancelled.".to_owned();
-    let hold = state.settings.borrow().hold_pushes && !push.local;
+/// Called by the hook. The answer is what git shows when the push is kept here.
+/// When it is empty, the hook passes the push on.
+pub fn decide(state: Arc<State>, push: Push) -> Result<String, String> {
     let mut exchange = blank(if push.local { "this PC" } else { "github.com" }.into(), "git".into());
     exchange.method = "PUSH".into();
     exchange.path = format!("/{}", push.repo);
     exchange.operation = Some(push.summary);
-    exchange.repo = Some(push.repo);
+    exchange.repo = Some(push.repo.clone());
     exchange.command = Some("git push".into());
     exchange.write = true;
-    exchange.phase = if hold { Phase::Held } else { Phase::Sent };
+    exchange.phase = Phase::Sent;
 
-    let (mut entry, answer) = {
-        let mut pushes = state.pushes.lock().unwrap();
-        let slot = pushes.get_mut(&push.ticket).ok_or_else(gone)?;
-        let entry = Entry::open(state.clone(), exchange);
-        *slot = Some(entry.id);
-        let mut log = state.log();
-        log.detail(entry.id).request_body = push.text;
-        let answer = hold.then(|| log.hold(entry.id));
-        drop(log);
-        (entry, answer)
-    };
-    match answer {
-        None => {}
-        Some(answer) => match answer.await {
-            Ok(true) => {}
-            Ok(false) => {
-                entry.close(|e| e.phase = Phase::Rejected);
-                return Err("this push was rejected in the app.".into());
-            }
-            // Dropping the entry marks it as cancelled.
-            Err(_) => return Err(gone()),
-        },
+    let mut pushes = state.pushes.lock().unwrap();
+    let slot = pushes.get_mut(&push.ticket).ok_or("the push was cancelled.")?;
+    if slot.hold {
+        let dir = mirror(&state.home, &push.repo).ok_or("the repository has no valid name.")?;
+        slot.waiting = Some(crate::queue::arrive(&state, exchange, push.text, push.upstream, dir, push.changes)?);
+        return Ok("saved, but NOT on GitHub yet. Send it under Held changes in the app.".into());
     }
+    drop(pushes);
+    let mut entry = Entry::open(state.clone(), exchange);
+    state.log().detail(entry.id).request_body = push.text;
     entry.close(|e| e.phase = Phase::Done);
-    Ok(())
+    Ok(String::new())
+}
+
+fn mirror(home: &Path, repo: &str) -> Option<PathBuf> {
+    let (owner, name) = repo.split_once('/')?;
+    (good(owner) && good(name)).then(|| home.join("mirrors").join(owner.to_ascii_lowercase()).join(format!("{}.git", name.to_ascii_lowercase())))
 }
 
 #[cfg(test)]

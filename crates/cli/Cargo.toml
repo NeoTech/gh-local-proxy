@@ -1,0 +1,16 @@
+[package]
+name = "glp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+glp-core.workspace = true
+glp-client.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,7 +1,7 @@
 //! First screen: is it on, what has it done, and which repositories are active.
 
 use crate::app::{App, Tab};
-use crate::link::Ask;
+use crate::link::{Ask, Command};
 use crate::theme::*;
 use crate::widgets::*;
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Ui};
@@ -28,10 +28,10 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if routed {
                         if ui.button("Send gh straight to GitHub").clicked() {
-                            self.asks.push(Ask::Route(false));
+                            self.asks.push(Ask::Do(Command::RouteGh(false)));
                         }
                     } else if ui.add_enabled_ui(!self.model.offline, |ui| primary(ui, "Send gh through the proxy")).inner.clicked() {
-                        self.asks.push(Ask::Route(true));
+                        self.asks.push(Ask::Do(Command::RouteGh(true)));
                     }
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         let (head, text) = match routed {

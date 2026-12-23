@@ -62,6 +62,32 @@ pub fn socket(state: Arc<State>) -> Result<(), String> {
     Ok(())
 }
 
+/// The local socket. Only this user may use it.
+#[cfg(unix)]
+pub fn socket(state: Arc<State>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ = std::fs::remove_file(&state.socket);
+    let failed = |e: std::io::Error| format!("Could not open {}: {e}", state.socket.display());
+    let listener = tokio::net::UnixListener::bind(&state.socket).map_err(failed)?;
+    std::fs::set_permissions(&state.socket, std::fs::Permissions::from_mode(0o600)).map_err(failed)?;
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        let origin = Origin { host: None, client: None, caller: caller::identify(&stream) };
+                        http(state, stream, origin).await;
+                    });
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+    });
+    Ok(())
+}
+
 /// The network port. Follows the settings: a changed port or LAN switch rebinds.
 pub async fn tcp(state: Arc<State>) {
     let mut settings = state.settings.subscribe();
@@ -216,6 +242,7 @@ pub fn blank(host: String, client: String) -> Exchange {
         phase: Phase::Tunnel,
         served: Served::GitHub,
         batch: 0,
+        steps: Vec::new(),
         status: None,
         wait_ms: 0,
         wait_reason: None,

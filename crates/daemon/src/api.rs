@@ -554,7 +554,7 @@ impl Api<'_> {
         let a = args.get("input").and_then(Value::as_object).unwrap_or(&none);
         let forge = self.forge;
         if name == "createRepository" {
-            return obj(Obj::Changed(Box::new(Obj::Repo(Box::new(self.new_repo(a)?)))));
+            return obj(Obj::Changed(Box::new(Obj::Repo(Box::new(self.new_repo(a, "")?)))));
         }
         let target = ["repositoryId", "id", "issueId", "pullRequestId", "subjectId", "labelableId", "assignableId"];
         let at = target.iter().map(|k| text(a, k)).find(|t| !t.is_empty()).ok_or_else(|| invalid("The request names no item"))?;
@@ -684,13 +684,26 @@ impl Api<'_> {
     }
 
     /// From GraphQL and REST, which name some things differently.
-    fn new_repo(&mut self, a: &Args) -> Res<Repo> {
+    fn new_repo(&mut self, a: &Args, org: &str) -> Res<Repo> {
         let name = text(a, "name");
         (self.make)(name).map_err(|e| invalid(e))?;
         self.forge.wipe(name);
         let mut r = self.forge.repo(name)?;
         r.description = text(a, "description").into();
         r.homepage = [text(a, "homepageUrl"), text(a, "homepage")].concat();
+        // For when it goes to GitHub.
+        let id = text(a, "ownerId");
+        r.owner = match id {
+            "" if org.eq_ignore_ascii_case(LOCAL_OWNER) => String::new(),
+            "" => org.into(),
+            i if i.starts_with(LOCAL_OWNER) => String::new(),
+            i => format!("id:{i}"),
+        };
+        let private = a.get("private").and_then(Value::as_bool).map(|p| if p { "PRIVATE" } else { "PUBLIC" });
+        r.visibility = match text(a, "visibility") {
+            "" => private.unwrap_or("").into(),
+            v => v.to_ascii_uppercase(),
+        };
         self.forge.save_repo(&r)?;
         self.touched.push(r.name.clone());
         Ok(r)
@@ -809,12 +822,12 @@ impl Api<'_> {
                 let all = self.names.iter().filter_map(|n| forge.repo(n).ok()).map(|r| self.rest_repo(&r)).collect();
                 return Ok(paged(all, &query));
             }
-            ("POST", ["orgs", _, "repos"]) => {
+            ("POST", ["user", "repos"] | ["orgs", _, "repos"]) => {
                 let extra = ["auto_init", "gitignore_template", "license_template"];
                 if extra.iter().any(|k| a.get(*k).is_some_and(|v| v.as_bool() != Some(false) && v.as_str() != Some(""))) {
                     return Err(invalid("Local repositories start empty. Leave out --add-readme, --gitignore and --license."));
                 }
-                let r = self.new_repo(a)?;
+                let r = self.new_repo(a, if parts[0] == "orgs" { parts[1] } else { "" })?;
                 return Ok(answer(201, self.rest_repo(&r)));
             }
             (_, ["repos", o, name, rest @ ..]) if o.eq_ignore_ascii_case(LOCAL_OWNER) => (forge.repo(name)?, rest),

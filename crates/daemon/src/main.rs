@@ -11,9 +11,12 @@ mod forge;
 mod git;
 mod gql;
 mod hook;
+mod journal;
 mod listen;
 mod local;
+mod play;
 mod proxy;
+mod queue;
 mod runner;
 mod runs;
 mod state;
@@ -51,6 +54,16 @@ fn main() {
     }
 }
 
+/// Such as systemd asks a service to stop.
+async fn terminated() {
+    #[cfg(unix)]
+    if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        s.recv().await;
+        return;
+    }
+    std::future::pending().await
+}
+
 fn route_git(home: &std::path::Path) -> Result<(), String> {
     let raw = std::fs::read(home.join("settings.json")).map_err(|_| "Start the daemon once first.")?;
     let settings: glp_core::Settings = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
@@ -64,6 +77,12 @@ fn run() -> Result<(), String> {
         // before it can touch the running one's socket.
         let home = glp_core::home_dir();
         std::fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
+        // It has keys and the contents of pushes in it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", home.display()))?;
+        }
         let control = control::bind().await?;
         let state = Arc::new(State::open(home)?);
         control::announce(&state, &control)?;
@@ -71,11 +90,13 @@ fn run() -> Result<(), String> {
         runs::clean_up(&state);
         local::open(&state).await?;
         tokio::spawn(local::keep_watching(state.clone()));
+        queue::recover(&state).await;
         listen::socket(state.clone())?;
         tokio::spawn(listen::tcp(state.clone()));
         println!("gh-proxyd {} is running. Socket: {}", env!("CARGO_PKG_VERSION"), state.socket.display());
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
+            _ = terminated() => {}
             _ = state.stop.notified() => {}
         }
         // Without this gh would keep dialing a socket nobody answers.

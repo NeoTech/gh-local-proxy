@@ -1,24 +1,27 @@
-//! Writes that wait for a yes or no.
+//! Writes that wait for a yes or no, and pushes that wait to be sent.
 
 use crate::app::App;
-use crate::link::Ask;
+use crate::link::{Ask, Command};
 use crate::theme::*;
 use crate::traffic::body_job;
 use crate::widgets::*;
 use eframe::egui::{self, Align, Layout, RichText, Ui};
-use glp_core::Exchange;
+use glp_core::{Exchange, Phase};
 
 impl App {
     pub fn held(&mut self, ui: &mut Ui) {
         let Some(s) = self.model.state.clone() else { return };
-        let held: Vec<Exchange> = self.model.held().cloned().collect();
+        let sending = |e: &&Exchange| e.phase == Phase::Sent && e.method == "PUSH";
+        let mut held: Vec<Exchange> = self.model.held().cloned().collect();
+        held.extend(self.model.items.values().filter(sending).cloned());
+        held.sort_by_key(|e| e.id);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             card(ui, |ui| {
                 let mut settings = self.draft.clone().unwrap_or_else(|| s.settings.clone());
                 let before = settings.clone();
                 let rows = [
                     (&mut settings.hold_writes, "Approve changes first", "New pull requests, comments, merges and other changes from gh wait here. gh waits too, until you decide. Reading is never held."),
-                    (&mut settings.hold_pushes, "Approve pushes first", "Works when git pushes go through the proxy. git waits until you decide."),
+                    (&mut settings.hold_pushes, "Keep pushes here first", "Works when git pushes go through the proxy. git push is done at once, and nothing reaches GitHub until you send it."),
                 ];
                 for (on, name, about) in rows {
                     ui.horizontal(|ui| {
@@ -48,11 +51,11 @@ impl App {
                     ui.label(title(format!("{} waiting", plural(held.len() as u64, "change", "changes"))));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if held.len() > 1 {
-                            if danger(ui, "Reject all").clicked() {
-                                self.asks.extend(held.iter().map(|e| Ask::Decide { id: e.id, approve: false }));
+                            if danger(ui, "Reject or drop all").clicked() {
+                                self.asks.extend(held.iter().filter(|e| e.phase == Phase::Held).map(|e| Ask::Do(Command::Reject(e.id))));
                             }
-                            if ui.button("Approve all").clicked() {
-                                self.asks.extend(held.iter().map(|e| Ask::Decide { id: e.id, approve: true }));
+                            if ui.button("Approve and send all").clicked() {
+                                self.asks.extend(held.iter().filter(|e| e.phase == Phase::Held).map(|e| Ask::Do(Command::Approve(e.id))));
                             }
                         }
                     });
@@ -73,11 +76,19 @@ impl App {
                 ui.label(RichText::new(repo).color(BLUE));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary(ui, "Approve").clicked() {
-                    self.asks.push(Ask::Decide { id: e.id, approve: true });
+                let push = e.method == "PUSH";
+                if e.phase == Phase::Sent {
+                    ui.label(RichText::new("Sending").color(BLUE));
+                    return;
                 }
-                if danger(ui, "Reject").clicked() {
-                    self.asks.push(Ask::Decide { id: e.id, approve: false });
+                let yes = if !push { "Approve" } else if e.error.is_some() { "Try again" } else { "Send to GitHub" };
+                if primary(ui, yes).clicked() {
+                    self.asks.push(Ask::Do(Command::Approve(e.id)));
+                }
+                let no = danger(ui, if push { "Drop" } else { "Reject" });
+                let no = if push { no.on_hover_text("The commits stay in your project.") } else { no };
+                if no.clicked() {
+                    self.asks.push(Ask::Do(Command::Reject(e.id)));
                 }
             });
         });
@@ -92,6 +103,13 @@ impl App {
             }
             ui.label(dim(ago(e.started)));
         });
+        if let Some(error) = &e.error {
+            ui.label(RichText::new(error).color(RED));
+        }
+        if e.steps.len() > 2 {
+            let steps: Vec<_> = e.steps.iter().map(|s| format!("{}  {}", ago(s.at), s.what.lines().next().unwrap_or(""))).collect();
+            ui.push_id(e.id, |ui| ui.collapsing("History", |ui| steps.iter().for_each(|s| drop(ui.label(dim(s))))));
+        }
         match self.model.details.get(&e.id) {
             None => {
                 self.model.details.insert(e.id, Err("Loading".into()));

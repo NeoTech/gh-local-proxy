@@ -34,6 +34,12 @@ pub struct Repo {
     pub workflows: bool,
     /// Workflow files that `gh workflow disable` turned off.
     pub stopped: Vec<String>,
+    /// `owner/name` on GitHub, once it was sent there.
+    pub upstream: String,
+    /// The owner that was asked for at creation: a login, or `id:` and an id.
+    pub owner: String,
+    /// PUBLIC, INTERNAL or PRIVATE. Empty is private.
+    pub visibility: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -112,13 +118,13 @@ pub fn invalid(text: impl Into<String>) -> Fail {
 pub type Res<T> = Result<T, Fail>;
 
 pub struct Forge {
-    db: Connection,
+    pub db: Connection,
     home: PathBuf,
     /// What happened to pull requests, for workflows.
     pub events: RefCell<Vec<Event>>,
 }
 
-fn sql(e: rusqlite::Error) -> Fail {
+pub fn sql(e: rusqlite::Error) -> Fail {
     fail("INTERNAL", format!("GH Local Proxy could not use its database: {e}"))
 }
 
@@ -130,7 +136,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 fn git_with(dir: &Path, args: &[&str], env: &[(&str, &str)], input: &str) -> Result<String, String> {
     use std::io::Write;
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args).envs(env.iter().copied());
+    cmd.args(crate::git::at(dir)).args(args).envs(env.iter().copied());
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -208,6 +214,7 @@ impl Forge {
              CREATE TABLE IF NOT EXISTS run(id INTEGER PRIMARY KEY, repo TEXT NOT NULL, json TEXT NOT NULL);",
         )
         .map_err(err)?;
+        db.execute_batch(crate::journal::TABLES).map_err(err)?;
         Ok(Self { db, home: home.to_owned(), events: Default::default() })
     }
 
@@ -224,7 +231,13 @@ impl Forge {
         for r in self.runs(name).unwrap_or_default() {
             let _ = self.delete_run(r.id);
         }
-        for sql in ["DELETE FROM item WHERE repo = ?1", "DELETE FROM repo WHERE name = ?1"] {
+        for sql in [
+            "DELETE FROM item WHERE repo = ?1",
+            "DELETE FROM repo WHERE name = ?1",
+            "DELETE FROM event WHERE repo = ?1",
+            "DELETE FROM seen WHERE repo = ?1",
+            "DELETE FROM played WHERE repo = ?1",
+        ] {
             let _ = self.db.execute(sql, [name.to_ascii_lowercase()]);
         }
     }
@@ -330,9 +343,16 @@ impl Forge {
 
     fn store(&self, repo: &str, i: &Item) -> Res<()> {
         let json = serde_json::to_string(i).unwrap();
+        let acts = crate::journal::diff(self.item(repo, i.number).ok().as_ref(), i);
+        if !acts.is_empty() {
+            // The commits come before what is said about them.
+            self.note_refs(repo)?;
+        }
+        let tx = self.db.unchecked_transaction().map_err(sql)?;
         let sql_text = "INSERT OR REPLACE INTO item(repo, number, json) VALUES(?1, ?2, ?3)";
-        self.db.execute(sql_text, params![repo.to_ascii_lowercase(), i.number as i64, json]).map_err(sql)?;
-        Ok(())
+        tx.execute(sql_text, params![repo.to_ascii_lowercase(), i.number as i64, json]).map_err(sql)?;
+        crate::journal::write(&tx, repo, &acts)?;
+        tx.commit().map_err(sql)
     }
 
     pub fn create(&self, repo: &str, mut item: Item) -> Res<Item> {
@@ -370,8 +390,11 @@ impl Forge {
 
     pub fn delete(&self, repo: &str, number: u64) -> Res<()> {
         let key = params![repo.to_ascii_lowercase(), number as i64];
-        self.db.execute("DELETE FROM item WHERE repo = ?1 AND number = ?2", key).map_err(sql)?;
-        Ok(())
+        let tx = self.db.unchecked_transaction().map_err(sql)?;
+        if tx.execute("DELETE FROM item WHERE repo = ?1 AND number = ?2", key).map_err(sql)? > 0 {
+            crate::journal::write(&tx, repo, &[crate::journal::Act::Delete { number }])?;
+        }
+        tx.commit().map_err(sql)
     }
 
     fn next_comment(&self, repo: &str) -> Res<u64> {
@@ -571,6 +594,7 @@ impl Forge {
 
     /// Brings open pull requests in line with the branches.
     pub fn after_push(&self, repo: &str) {
+        let _ = self.note_refs(repo);
         for mut i in self.items(repo).unwrap_or_default() {
             if i.state() != "OPEN" {
                 continue;

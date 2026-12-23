@@ -1,7 +1,10 @@
 //! Runs the real daemon against a stand-in for GitHub, over the local socket.
-#![cfg(windows)]
 
 use glp_core::{Control, Exchange, Phase, Served, Settings, Snapshot};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use uds_windows::UnixStream;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -9,6 +12,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Elsewhere than where it was built, such as on Linux when built on Windows.
+fn proxyd() -> PathBuf {
+    std::env::var_os("GLP_TEST_PROXYD").map_or(env!("CARGO_BIN_EXE_gh-proxyd").into(), PathBuf::from)
+}
 
 struct Reply {
     status: u16,
@@ -101,11 +109,17 @@ impl Daemon {
         settings.throttle.write_gap_ms = 0;
         change(&mut settings);
         std::fs::write(home.join("settings.json"), serde_json::to_string(&settings).unwrap()).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_gh-proxyd"))
+        Self::run(home, upstream)
+    }
+
+    fn run(home: PathBuf, upstream: &str) -> Self {
+        let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let child = Command::new(proxyd())
             .env("GH_LOCAL_PROXY_HOME", &home)
             .env("GH_LOCAL_PROXY_CONTROL_PORT", free().to_string())
             .env("GH_LOCAL_PROXY_UPSTREAM", upstream)
             // Never the developer's own gh settings.
+            .env("GH_TOKEN", "not-a-real-token")
             .env("GH_CONFIG_DIR", home.join("gh"))
             .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -122,8 +136,22 @@ impl Daemon {
         Self { child, home, control }
     }
 
-    fn open(&self, request: &str, body: &str) -> uds_windows::UnixStream {
-        let mut s = uds_windows::UnixStream::connect(self.home.join("gh.sock")).unwrap();
+    /// Ends it without a chance to tidy up, and starts it again.
+    fn crash(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for left in ["gh.sock", "control.json"] {
+            let _ = std::fs::remove_file(self.home.join(left));
+        }
+        let fresh = Self::run(self.home.clone(), "http://127.0.0.1:1");
+        // Only the old one's folder must stay.
+        let mut fresh = std::mem::ManuallyDrop::new(fresh);
+        std::mem::swap(&mut self.child, &mut fresh.child);
+        std::mem::swap(&mut self.control, &mut fresh.control);
+    }
+
+    fn open(&self, request: &str, body: &str) -> UnixStream {
+        let mut s = UnixStream::connect(self.home.join("gh.sock")).unwrap();
         let text = format!(
             "{request} HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token sekrit\r\nUser-Agent: GitHub CLI 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -341,11 +369,11 @@ struct Work<'a>(&'a Daemon);
 impl<'a> Work<'a> {
     fn new(d: &'a Daemon) -> Self {
         let w = Self(d);
-        let base = "[user]\nname=t\nemail=t@example.com\n[init]\ndefaultBranch=main\n[core]\nautocrlf=false\n";
+        let base = "[user]\nname=t\nemail=t@example.com\n[init]\ndefaultBranch=main\n[core]\nautocrlf=false\n[safe]\nbareRepository=explicit\n";
         std::fs::write(d.home.join("gitconfig"), base).unwrap();
         w.proxyd("route-git");
         w.at("", &["init", "-q", "--bare", "hub/o/r.git"]);
-        w.at("", &["init", "-q", "work"]);
+        w.at("", &["init", "-q", "project"]);
         w.git(&["remote", "add", "origin", "git@github.com:o/r.git"]);
         w.commit("one");
         // The first commit is there already, as in a normal clone.
@@ -354,7 +382,7 @@ impl<'a> Work<'a> {
     }
 
     fn proxyd(&self, what: &str) {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_gh-proxyd"));
+        let mut c = Command::new(proxyd());
         c.arg(what).env("GH_LOCAL_PROXY_HOME", &self.0.home).env("GH_CONFIG_DIR", self.0.home.join("gh"));
         assert!(c.env("GIT_CONFIG_GLOBAL", self.0.home.join("gitconfig")).status().unwrap().success());
     }
@@ -379,23 +407,23 @@ impl<'a> Work<'a> {
     }
 
     fn git(&self, args: &[&str]) -> String {
-        self.at("work", args)
+        self.at("project", args)
     }
 
     fn commit(&self, text: &str) -> String {
-        std::fs::write(self.0.home.join("work/file.txt"), format!("{text}\n")).unwrap();
+        std::fs::write(self.0.home.join("project/file.txt"), format!("{text}\n")).unwrap();
         self.git(&["add", "."]);
         self.git(&["commit", "-qm", text]);
         self.git(&["rev-parse", "HEAD"])
     }
 
     fn hub(&self, name: &str) -> Option<String> {
-        let out = self.command("hub/o/r.git", &["rev-parse", "-q", "--verify", name]).output().unwrap();
+        let out = self.command("hub/o/r.git", &["--git-dir=.", "rev-parse", "-q", "--verify", name]).output().unwrap();
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
     fn push(&self, args: &[&str]) -> Child {
-        self.command("work", &[&["push"], args].concat()).spawn().unwrap()
+        self.command("project", &[&["push"], args].concat()).spawn().unwrap()
     }
 
     fn finish(&self, push: Child) -> (bool, String) {
@@ -403,50 +431,111 @@ impl<'a> Work<'a> {
         (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
-    fn held(&self) -> Exchange {
-        self.0.wait_for(|e| e.phase == Phase::Held)
+}
+
+impl Work<'_> {
+    /// Pushes, which is done at once, and gives what waits now.
+    fn kept(&self, args: &[&str]) -> Exchange {
+        let before = self.0.state().changed.iter().map(|e| e.id).max().unwrap_or(0);
+        let (ok, said) = self.finish(self.push(args));
+        assert!(ok && said.contains("NOT on GitHub yet"), "{said}");
+        self.0.wait_for(|e| e.id > before && e.phase == Phase::Held)
+    }
+
+    fn forward(&self, id: u64) {
+        assert_eq!(self.0.ask(&format!("POST /approve/{id}"), "").0, 200);
+    }
+
+    /// Where the daemon's copy says the branch is.
+    fn copy(&self, args: &[&str]) -> String {
+        self.at("mirrors/o/r.git", &[&["--git-dir=."], args].concat())
     }
 }
 
+fn steps(e: &Exchange) -> Vec<&str> {
+    e.steps.iter().map(|s| s.what.split(':').next().unwrap()).collect()
+}
+
 #[test]
-fn a_push_waits_and_then_reaches_github() {
+fn a_push_is_kept_and_sent_later() {
     let d = Daemon::start("push", "http://127.0.0.1:1", |_| {});
     let w = Work::new(&d);
     let (first, second) = (w.hub("main").unwrap(), w.commit("two"));
-    let push = w.push(&["origin", "main"]);
-    let e = w.held();
+    let e = w.kept(&["origin", "main"]);
     assert_eq!((e.operation.as_deref(), e.repo.as_deref(), e.write), (Some("push main"), Some("o/r"), true));
     assert_eq!(w.hub("main").unwrap(), first);
     let shown = d.ask(&format!("GET /detail/{}", e.id), "").1;
     assert!(shown.contains("two") && shown.contains("+two") && shown.contains("-one"), "{shown}");
-    assert_eq!(d.ask(&format!("POST /approve/{}", e.id), "").0, 200);
-    let (ok, said) = w.finish(push);
-    assert!(ok, "{said}");
+    w.forward(e.id);
+    let e = d.wait_for(|x| x.id == e.id && x.phase == Phase::Done);
     assert_eq!(w.hub("main").unwrap(), second);
-    assert_eq!(d.wait_for(|x| x.id == e.id).phase, Phase::Done);
+    assert_eq!(steps(&e), ["Arrived from git", "Kept here", "Sending to GitHub", "Sent to GitHub"]);
+    assert_ne!(d.ask(&format!("POST /approve/{}", e.id), "").0, 200);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(w.copy(&["for-each-ref", "refs/glp"]), "");
 }
 
 #[test]
-fn rejected_and_abandoned_pushes_never_arrive() {
+fn dropped_and_replaced_pushes_never_arrive() {
     let d = Daemon::start("pushno", "http://127.0.0.1:1", |_| {});
     let w = Work::new(&d);
     let first = w.hub("main").unwrap();
     w.commit("two");
-    let push = w.push(&["origin", "main"]);
-    let id = w.held().id;
-    d.ask(&format!("POST /reject/{id}"), "");
-    let (ok, said) = w.finish(push);
-    assert!(!ok && said.contains("rejected in the app"), "{said}");
-
-    let mut push = w.push(&["origin", "main"]);
-    let id = d.wait_for(|e| e.phase == Phase::Held && e.id != id).id;
-    // Ends the helper that holds the connection too, as Ctrl+C does.
-    let pid = push.id().to_string();
-    Command::new("taskkill").args(["/T", "/F", "/PID", &pid]).stdout(Stdio::null()).status().unwrap();
-    let _ = push.wait();
-    assert_eq!(d.wait_for(|e| e.id == id && e.phase != Phase::Held).phase, Phase::Abandoned);
-    assert_ne!(d.ask(&format!("POST /approve/{id}"), "").0, 200);
+    let one = w.kept(&["origin", "main", "main:side"]);
+    let last = w.commit("three");
+    // Takes over main, and leaves the other branch.
+    let two = w.kept(&["origin", "main"]);
+    let one = d.wait_for(|e| e.id == one.id && e.steps.len() == 3);
+    assert_eq!((one.phase, steps(&one)[2]), (Phase::Held, &*format!("Replaced by push {}", two.id)));
+    w.forward(one.id);
+    d.wait_for(|e| e.id == one.id && e.phase == Phase::Done);
     assert_eq!(w.hub("main").unwrap(), first);
+    assert!(w.hub("side").is_some());
+    let three = w.kept(&["--force", "origin", "main~1:main"]);
+    assert_eq!(d.wait_for(|e| e.id == two.id && e.phase != Phase::Held).phase, Phase::Replaced);
+    d.ask(&format!("POST /reject/{}", three.id), "");
+    assert_eq!(d.wait_for(|e| e.id == three.id && e.phase != Phase::Held).phase, Phase::Rejected);
+    assert_eq!(w.hub("main").unwrap(), first);
+    // After dropping, the same commits can be pushed again.
+    let again = w.kept(&["origin", "main"]);
+    w.forward(again.id);
+    d.wait_for(|e| e.id == again.id && e.phase == Phase::Done);
+    assert_eq!(w.hub("main").unwrap(), last);
+}
+
+#[test]
+fn kept_pushes_outlive_a_crash_and_need_no_github() {
+    let mut d = Daemon::start("pushoff", "http://127.0.0.1:1", |_| {});
+    let (one, two, last) = {
+        let w = Work::new(&d);
+        w.commit("two");
+        let one = w.kept(&["origin", "main:a"]);
+        // GitHub goes away.
+        std::fs::rename(d.home.join("hub"), d.home.join("away")).unwrap();
+        let last = w.commit("three");
+        let two = w.kept(&["origin", "main:b"]);
+        w.forward(two.id);
+        let failed = d.wait_for(|e| e.id == two.id && e.error.is_some());
+        assert_eq!(failed.phase, Phase::Held);
+        assert!(failed.error.unwrap().contains("could not be reached"));
+        (one.id, two.id, last)
+    };
+    d.crash();
+    let state = d.state();
+    let waiting: Vec<_> = state.changed.iter().filter(|e| e.phase == Phase::Held).map(|e| e.id).collect();
+    assert_eq!(waiting, [one, two]);
+    assert!(d.ask(&format!("GET /detail/{two}"), "").1.contains("+three"));
+    let w = Work(&d);
+    // Not even a clean-up by git may take the commits.
+    w.copy(&["gc", "-q", "--prune=now"]);
+    std::fs::rename(d.home.join("away"), d.home.join("hub")).unwrap();
+    w.forward(two);
+    let e = d.wait_for(|e| e.id == two && e.phase == Phase::Done);
+    assert_eq!(steps(&e), ["Arrived from git", "Kept here", "Sending to GitHub", "Not sent", "Sending to GitHub", "Sent to GitHub"]);
+    assert_eq!(w.hub("b").unwrap(), last);
+    // A new push never gets the number of an old one.
+    w.commit("four");
+    assert!(w.kept(&["origin", "main:c"]).id > two);
 }
 
 #[test]
@@ -469,12 +558,11 @@ fn force_new_and_deleted_branches_are_named() {
 }
 
 #[test]
-fn a_push_github_moved_past_is_refused() {
+fn a_push_github_moved_past_stays_here() {
     let d = Daemon::start("pushold", "http://127.0.0.1:1", |_| {});
     let w = Work::new(&d);
     w.commit("two");
-    let push = w.push(&["origin", "main"]);
-    let id = w.held().id;
+    let id = w.kept(&["origin", "main"]).id;
     // Someone else pushes while this one waits.
     w.at("", &["clone", "-q", "hub/o/r.git", "other"]);
     std::fs::write(d.home.join("other/new.txt"), "x").unwrap();
@@ -482,10 +570,16 @@ fn a_push_github_moved_past_is_refused() {
     w.at("other", &["commit", "-qm", "theirs"]);
     w.at("other", &["push", "-q", "../hub/o/r.git", "HEAD:main"]);
     let theirs = w.hub("main");
-    d.ask(&format!("POST /approve/{id}"), "");
-    let (ok, said) = w.finish(push);
-    assert!(!ok && said.contains("GitHub did not take the push"), "{said}");
+    w.forward(id);
+    let e = d.wait_for(|e| e.id == id && e.error.is_some());
+    assert!(e.phase == Phase::Held && e.error.as_ref().unwrap().contains("changed on GitHub since"), "{e:?}");
     assert_eq!(w.hub("main"), theirs);
+    // The way out that the message gives.
+    w.git(&["pull", "-q", "--rebase", "../hub/o/r.git", "main"]);
+    let next = w.kept(&["origin", "main"]).id;
+    w.forward(next);
+    d.wait_for(|e| e.id == next && e.phase == Phase::Done);
+    assert_eq!(w.hub("main").unwrap(), w.git(&["rev-parse", "HEAD"]));
 }
 
 #[test]
@@ -495,7 +589,7 @@ fn a_large_push_and_a_wrong_key() {
     // Does not compress, and is over git's 1 MB limit for sending in one piece.
     let mut x = 1u64;
     let noise: Vec<u8> = (0..3 << 20).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
-    std::fs::write(d.home.join("work/noise.bin"), noise).unwrap();
+    std::fs::write(d.home.join("project/noise.bin"), noise).unwrap();
     let head = w.commit("big");
     let (ok, said) = w.finish(w.push(&["origin", "main"]));
     assert!(ok, "{said}");
@@ -542,7 +636,7 @@ fn local_repositories_work_without_github() {
     w.git(&["remote", "add", "pc", "https://github.com/local.pc/Notes.git"]);
     let mut x = 1u64;
     let noise: Vec<u8> = (0..2 << 20).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
-    std::fs::write(d.home.join("work/noise.bin"), noise).unwrap();
+    std::fs::write(d.home.join("project/noise.bin"), noise).unwrap();
     let head = w.commit("big");
     w.git(&["push", "-q", "pc", "main:trunk"]);
     d.wait_for(|e| e.repo.as_deref() == Some("local.pc/Notes") && e.phase == Phase::Done);
@@ -565,10 +659,8 @@ fn local_repositories_work_without_github() {
     assert!(!w.finish(w.push(&["pc", ":trunk"])).0);
 
     // Still held for GitHub.
-    let push = w.push(&["origin", "main"]);
-    let id = w.held().id;
+    let id = w.kept(&["origin", "main"]).id;
     d.ask(&format!("POST /reject/{id}"), "");
-    assert!(!w.finish(push).0);
 
     let out = w.command("", &["ls-remote", "https://github.com/local.pc/other"]).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("Create it in GH Local Proxy"), "{}", String::from_utf8_lossy(&out.stderr));
@@ -615,7 +707,7 @@ impl<'a> Gh<'a> {
     fn try_gh(&self, args: &[&str]) -> (bool, String) {
         let home = &self.0.0.home;
         let mut c = Command::new("gh");
-        c.args(args).current_dir(home.join("work")).stdin(Stdio::null());
+        c.args(args).current_dir(home.join("project")).stdin(Stdio::null());
         c.env("GH_CONFIG_DIR", home.join("gh")).env("GIT_CONFIG_GLOBAL", home.join("gitconfig")).env("GIT_CONFIG_NOSYSTEM", "1");
         c.env("GH_TOKEN", "not-a-real-token").env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env_remove("GH_REPO");
         let out = c.output().expect("these tests need gh");
@@ -631,7 +723,7 @@ impl<'a> Gh<'a> {
     fn branch(&self, name: &str, file: &str, text: &str) {
         let w = &self.0;
         w.git(&["checkout", "-q", "-b", name, "origin/main"]);
-        std::fs::write(w.0.home.join("work").join(file), text).unwrap();
+        std::fs::write(w.0.home.join("project").join(file), text).unwrap();
         w.git(&["add", "."]);
         w.git(&["commit", "-qm", &format!("Work on {name}")]);
         w.git(&["push", "-q", "-u", "origin", name]);
@@ -686,7 +778,7 @@ fn gh_pull_requests_for_a_local_repository() {
     assert!(!g.try_gh(&["pr", "create", "-t", "Again", "-b", "", "--base", "main"]).0);
     assert!(g.gh(&["pr", "diff", "2"]).contains("+better"));
     g.gh(&["pr", "review", "2", "--approve"]);
-    std::fs::write(d.home.join("work/more.txt"), "x").unwrap();
+    std::fs::write(d.home.join("project/more.txt"), "x").unwrap();
     w.git(&["add", "."]);
     w.git(&["commit", "-qm", "more"]);
     w.git(&["push", "-q"]);
@@ -741,6 +833,11 @@ fn local_repositories_are_not_deleted_or_created_on_github_by_mistake() {
     assert!(d.home.join("repos/a.git/HEAD").exists());
     assert!(!g.try_gh(&["release", "create", "v1", "-n", "x", "-R", "local.pc/a"]).0);
     assert_eq!(d.send("GET /repos/local.pc/nope/issues", "").status, 404);
+    // Without its length, as `gh api --input -` sends it.
+    let mut s = UnixStream::connect(d.home.join("gh.sock")).unwrap();
+    let text = "POST /repos/local.pc/a/issues HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\n{\"title\":\"Pipe\"}\r\n0\r\n\r\n";
+    s.write_all(text.as_bytes()).unwrap();
+    assert!(read_message(&mut BufReader::new(s)).unwrap().0.contains("201"));
 }
 
 #[test]
@@ -758,7 +855,7 @@ fn issues_survive_a_restart_and_general_questions_go_to_github() {
     std::fs::remove_file(d.home.join("gh.sock")).unwrap();
     let port = d.control.port.to_string();
     // This time without a GitHub to reach.
-    d.child = Command::new(env!("CARGO_BIN_EXE_gh-proxyd"))
+    d.child = Command::new(proxyd())
         .env("GH_LOCAL_PROXY_HOME", &d.home)
         .env("GH_LOCAL_PROXY_CONTROL_PORT", port)
         .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
@@ -785,7 +882,7 @@ impl Gh<'_> {
         if on {
             self.0.0.ask("POST /local/w/workflows/on", "");
         }
-        let work = self.0.0.home.join("work");
+        let work = self.0.0.home.join("project");
         std::fs::create_dir_all(work.join(".github/workflows")).unwrap();
         std::fs::write(work.join(".github/workflows/w.yml"), flow).unwrap();
         self.0.git(&["remote", "add", "origin", "https://github.com/local.pc/w.git"]);
@@ -889,7 +986,7 @@ jobs:
     assert!(g.gh(&["run", "view", &id, "--log"]).contains("a *** b"));
 
     // A file with a mistake says so.
-    std::fs::write(d.home.join("work/.github/workflows/w.yml"), "on: push\njobs:\n  a:\n    steps: 3\n").unwrap();
+    std::fs::write(d.home.join("project/.github/workflows/w.yml"), "on: push\njobs:\n  a:\n    steps: 3\n").unwrap();
     g.push("Oops");
     let (id, how) = g.ended();
     assert_eq!(how, "failure");
@@ -937,7 +1034,7 @@ jobs:
         assert_eq!(g.ended(), (first.clone(), "cancelled".into()));
         assert!(!alive(&beat), "the background program is still there");
         assert!(g.gh(&["run", "view", &first, "--log"]).contains("said goodbye"));
-        assert!(!d.home.join("work").join(format!("{first}-0")).exists());
+        assert!(!d.home.join("project").join(format!("{first}-0")).exists());
 
         g.gh(&["workflow", "run", "w.yml", "-f", "mode=short"]);
         let (id, how) = g.ended();
@@ -958,9 +1055,10 @@ jobs:
     // Ending the daemon the hard way takes its programs along.
     d.child.kill().unwrap();
     d.child.wait().unwrap();
-    assert!(!alive(&beat), "the programs outlived the daemon");
+    // Elsewhere only a service manager can do that.
+    assert!(!cfg!(windows) || !alive(&beat), "the programs outlived the daemon");
     std::fs::remove_file(d.home.join("gh.sock")).unwrap();
-    d.child = Command::new(env!("CARGO_BIN_EXE_gh-proxyd"))
+    d.child = Command::new(proxyd())
         .env("GH_LOCAL_PROXY_HOME", &d.home)
         .env("GH_LOCAL_PROXY_CONTROL_PORT", d.control.port.to_string())
         .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
@@ -1014,7 +1112,7 @@ jobs:
     assert_eq!(g.gh(&["pr", "list", "--json", "title", "--jq", ".[].title"]), "From a workflow");
     let w = &g.0;
     w.git(&["pull", "-q"]);
-    std::fs::write(d.home.join("work/new.md"), "x").unwrap();
+    std::fs::write(d.home.join("project/new.md"), "x").unwrap();
     g.push("Only text");
     assert_eq!(g.runs().len(), 1);
     // Closing and opening it again by hand counts.
@@ -1068,7 +1166,7 @@ jobs:
     assert!(log.contains("make (ubuntu-latest, 2, yes-please)") && log.contains("cannot run this action"), "{log}");
     assert_eq!(g.runs()[0].title, "For me");
     g.gh(&["run", "download", &id, "-n", "n2", "-D", "got"]);
-    assert_eq!(std::fs::read_to_string(d.home.join("work/got/2.txt")).unwrap(), "me-2-yes-please-true\n");
+    assert_eq!(std::fs::read_to_string(d.home.join("project/got/2.txt")).unwrap(), "me-2-yes-please-true\n");
     g.gh(&["run", "delete", &id]);
     assert!(g.gh(&["run", "list"]).is_empty() && !d.home.join("runs").join(&id).exists());
 }
@@ -1119,7 +1217,7 @@ fn again(d: &mut Daemon) {
     d.child.kill().unwrap();
     d.child.wait().unwrap();
     std::fs::remove_file(d.home.join("gh.sock")).unwrap();
-    d.child = Command::new(env!("CARGO_BIN_EXE_gh-proxyd"))
+    d.child = Command::new(proxyd())
         .env("GH_LOCAL_PROXY_HOME", &d.home)
         .env("GH_LOCAL_PROXY_CONTROL_PORT", d.control.port.to_string())
         .env("GH_LOCAL_PROXY_UPSTREAM", "http://127.0.0.1:1")
@@ -1143,7 +1241,7 @@ fn existing_projects_can_be_added() {
     let g = Gh::new(&d, seen);
     let w = &g.0;
     let add = |path: std::path::PathBuf, name: &str| d.ask("POST /adopt", &serde_json::json!({ "path": path, "name": name }).to_string());
-    let work = d.home.join("work");
+    let work = d.home.join("project");
     w.git(&["tag", "v1"]);
     w.git(&["branch", "side"]);
     // Hooks of the project have no say in this.
@@ -1183,7 +1281,7 @@ fn existing_projects_can_be_added() {
     assert_eq!(w.at("hubby", &["config", "remote.local.url"]), "https://github.com/local.pc/hubby.git");
 
     // A bare one stays where it is, and can be let go.
-    w.at("", &["clone", "-q", "--bare", "work", "Shared.git"]);
+    w.at("", &["clone", "-q", "--bare", "project", "Shared.git"]);
     assert_eq!(add(d.home.join("Shared.git"), "").1, "Shared");
     assert!(!d.home.join("repos/shared.git").exists());
     w.at("", &["clone", "-q", "https://github.com/local.pc/shared.git", "copy"]);
@@ -1345,4 +1443,237 @@ fn waiting_reads_gather_while_the_limits_hold_them() {
     });
     let sent = seen.lock().unwrap().iter().filter(|(_, q)| !q.is_empty()).count();
     assert!(sent <= 4, "{sent}");
+}
+
+#[test]
+fn git_coming_by_is_noticed_without_a_push() {
+    let (url, _seen) = quiet_github();
+    let d = Daemon::start("contact", &url, |_| {});
+    let w = Work::new(&d);
+    assert_eq!(d.state().push_contact, None);
+    w.git(&["remote", "get-url", "--push", "origin"]);
+    assert_eq!(d.state().push_contact, None);
+    w.git(&["push", "--dry-run", "origin", "main"]);
+    let c = d.state().push_contact.unwrap();
+    assert_eq!((c.repo.as_str(), c.error), ("o/r", None));
+    // Nothing was sent, so nothing is in the log or waits for a yes.
+    assert!(d.state().changed.is_empty());
+    std::fs::rename(d.home.join("hub"), d.home.join("gone")).unwrap();
+    // Without GitHub it is noticed too, and still works, as the push would be kept.
+    w.git(&["push", "--dry-run", "origin", "main"]);
+    assert!(d.state().push_contact.unwrap().error.is_some());
+}
+
+/// A GitHub that keeps what it is told, for one repository.
+#[derive(Default)]
+struct Hub {
+    dir: PathBuf,
+    repo: Option<serde_json::Value>,
+    items: Vec<serde_json::Value>,
+    comments: Vec<(u64, serde_json::Value)>,
+    /// The next issue with this title is made, but the answer gets lost.
+    lose: String,
+    /// Refuse issues with this title.
+    refuse: String,
+    log: Vec<String>,
+}
+
+impl Hub {
+    fn git(&self, args: &[&str]) -> bool {
+        let mut c = Command::new("git");
+        c.args(args).env("GIT_CONFIG_GLOBAL", self.dir.join("none")).env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_CONFIG_PARAMETERS");
+        c.stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success()
+    }
+
+    fn answer(&mut self, method: &str, path: &str, b: serde_json::Value) -> (u16, serde_json::Value) {
+        use serde_json::json;
+        let path = path.split('?').next().unwrap().trim_matches('/').to_owned();
+        if method != "GET" {
+            self.log.push(format!("{method} {path}"));
+        }
+        let parts: Vec<&str> = path.split('/').collect();
+        let git = self.dir.join("me/app.git").to_string_lossy().into_owned();
+        match (method, parts.as_slice()) {
+            ("GET", ["user"]) => return (200, json!({ "login": "me" })),
+            ("POST", ["user", "repos"]) => {
+                assert!(self.git(&["init", "-q", "--bare", "--initial-branch=main", &git]));
+                self.repo = Some(b.clone());
+                return (201, b);
+            }
+            _ => {}
+        }
+        let Some(repo) = self.repo.as_mut().filter(|_| path.starts_with("repos/me/app")) else { return (404, json!({ "message": "Not Found" })) };
+        let number = parts.get(4).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+        match (method, &parts[3..]) {
+            ("GET", []) => (200, repo.clone()),
+            ("PATCH", []) => {
+                b.as_object().unwrap().iter().for_each(|(k, v)| repo[k] = v.clone());
+                (200, repo.clone())
+            }
+            ("GET", ["labels"]) => (200, json!([{ "name": "bug" }])),
+            ("POST", ["labels"]) => (201, b),
+            ("GET", ["issues"]) => (200, self.items.iter().rev().cloned().collect()),
+            ("POST", [kind @ ("issues" | "pulls")]) => {
+                if b["title"] == self.refuse.as_str() {
+                    return (422, json!({ "message": "Validation Failed", "errors": [{ "message": "no such thing" }] }));
+                }
+                let mut i = b.clone();
+                (i["number"], i["state"], i["merged"]) = ((self.items.len() + 1).into(), "open".into(), false.into());
+                if *kind == "pulls" {
+                    let out = Command::new("git").args(["--git-dir", &git, "rev-parse", "-q", "--verify", b["head"].as_str().unwrap()]).output().unwrap();
+                    if !out.status.success() {
+                        return (422, json!({ "message": "head is missing" }));
+                    }
+                    i["sha"] = String::from_utf8(out.stdout).unwrap().trim().into();
+                }
+                self.items.push(i.clone());
+                if b["title"] == self.lose.as_str() {
+                    self.lose.clear();
+                    return (500, json!({ "message": "lost" }));
+                }
+                (201, i)
+            }
+            ("GET", ["pulls", _]) => {
+                let i = self.items[number - 1].clone();
+                let (sha, base) = (i["sha"].as_str().unwrap(), i["base"].as_str().unwrap());
+                if i["state"] == "open" && self.git(&["--git-dir", &git, "merge-base", "--is-ancestor", sha, base]) {
+                    (self.items[number - 1]["merged"], self.items[number - 1]["state"]) = (true.into(), "closed".into());
+                }
+                (200, self.items[number - 1].clone())
+            }
+            ("GET", ["issues", _]) => (200, self.items[number - 1].clone()),
+            ("PATCH", ["issues" | "pulls", _]) => {
+                b.as_object().unwrap().iter().for_each(|(k, v)| self.items[number - 1][k] = v.clone());
+                (200, self.items[number - 1].clone())
+            }
+            ("PUT", ["issues", _, "labels"]) => {
+                self.items[number - 1]["labels"] = b["labels"].clone();
+                (200, json!([]))
+            }
+            ("GET", ["issues", _, "comments"]) => (200, self.comments.iter().filter(|(n, _)| *n == number as u64).map(|(_, c)| c.clone()).collect()),
+            ("POST", ["issues", _, "comments"] | ["pulls", _, "reviews"]) => {
+                let c = json!({ "id": 100 + self.comments.len(), "body": b["body"] });
+                self.comments.push((number as u64, c.clone()));
+                (201, c)
+            }
+            _ => (404, json!({ "message": format!("{method} {path}") })),
+        }
+    }
+
+    fn serve(self) -> (String, Arc<Mutex<Hub>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hub = Arc::new(Mutex::new(self));
+        let all = hub.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let hub = all.clone();
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    while let Some((first, headers, body)) = read_message(&mut r) {
+                        assert!(!headers.contains("x-glp-play"));
+                        let mut words = first.split(' ');
+                        let (method, path) = (words.next().unwrap(), words.next().unwrap());
+                        let (status, v) = hub.lock().unwrap().answer(method, path, serde_json::from_slice(&body).unwrap_or_default());
+                        let v = v.to_string();
+                        let _ = write!(s, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{v}", v.len());
+                    }
+                });
+            }
+        });
+        (url, hub)
+    }
+}
+
+/// Sends everything, and gives the error it stopped at.
+fn push_all(d: &Daemon, how: &str) -> Option<String> {
+    let (status, said) = d.ask("POST /local/app/push-all", how);
+    assert_eq!(status, 200, "{said}");
+    let begun = Instant::now();
+    loop {
+        let o = d.state().local[0].outbox.clone();
+        if !o.running {
+            return o.error;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(60), "{o:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn work_done_here_is_played_back_to_github() {
+    let home = std::env::temp_dir().join(format!("glp-{}-play", std::process::id()));
+    let (url, hub) = Hub { dir: home.join("hub"), lose: "Third".into(), ..Default::default() }.serve();
+    let d = Daemon::start("play", &url, |s| (s.work_locally, s.hold_writes, s.throttle.write_gap_ms) = (true, true, 0));
+    let g = Gh::new(&d, Default::default());
+    let w = &g.0;
+    // As if it went to GitHub.
+    g.gh(&["repo", "create", "app", "--public", "--description", "Mine", "--source", ".", "--push"]);
+    g.gh(&["issue", "create", "-t", "Bug", "-b", "", "-l", "bug"]);
+    g.gh(&["issue", "create", "-t", "Oops", "-b", ""]);
+    g.gh(&["issue", "delete", "2", "--yes"]);
+    g.gh(&["issue", "create", "-t", "Third", "-b", "after #1"]);
+    g.branch("one", "file.txt", "better\n");
+    g.gh(&["pr", "create", "-t", "Better", "-b", "Fixes #1", "--base", "main"]);
+    g.gh(&["pr", "comment", "4", "-b", "about #3"]);
+    g.gh(&["pr", "review", "4", "--approve"]);
+    g.gh(&["pr", "merge", "4", "--merge", "--delete-branch"]);
+    w.git(&["fetch", "-q"]);
+    g.branch("two", "two.txt", "2");
+    g.gh(&["pr", "create", "-t", "Flat", "-b", "", "--base", "main"]);
+    g.gh(&["pr", "merge", "5", "--squash", "--delete-branch"]);
+    assert!(hub.lock().unwrap().log.is_empty() && hub.lock().unwrap().repo.is_none());
+    let o = d.state().local[0].outbox.clone();
+    assert!(o.target.is_empty() && !o.steps.iter().any(|s| s.contains("Oops")), "{o:?}");
+
+    // The answer about one of them gets lost on the way.
+    let error = push_all(&d, "{}").unwrap();
+    assert!(error.contains("Third"), "{error}");
+    assert_eq!(push_all(&d, "{}"), None);
+    {
+        let h = hub.lock().unwrap();
+        assert_eq!((&h.repo.as_ref().unwrap()["private"], &h.repo.as_ref().unwrap()["description"]), (&false.into(), &"Mine".into()));
+        let titles: Vec<_> = h.items.iter().map(|i| i["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, ["Bug", "Third", "Better", "Flat"], "{:?}", h.log);
+        let states: Vec<_> = h.items.iter().map(|i| (i["state"].as_str().unwrap(), i["merged"].as_bool().unwrap())).collect();
+        assert_eq!(states, [("closed", false), ("open", false), ("closed", true), ("closed", false)]);
+        assert_eq!((&h.items[2]["body"], &h.items[0]["labels"][0]), (&"Fixes #1".into(), &"bug".into()));
+        let said: Vec<_> = h.comments.iter().map(|(n, c)| (*n, c["body"].as_str().unwrap())).collect();
+        assert_eq!(said[..2], [(3, "about #2"), (3, "Approved.")]);
+        assert!(said[2].0 == 4 && said[2].1.starts_with("Merged as "));
+    }
+    assert_eq!(hub.lock().unwrap().repo.as_ref().unwrap()["default_branch"], "main");
+    // The very same commits.
+    let there = w.at("hub/me/app.git", &["--git-dir=.", "for-each-ref", "--format=%(refname) %(objectname)"]);
+    assert_eq!(there, w.at("repos/app.git", &["--git-dir=.", "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]));
+    assert_eq!(w.at("repos/app.git", &["--git-dir=.", "for-each-ref", "refs/glp"]), "");
+    let o = d.state().local[0].outbox.clone();
+    assert_eq!((o.count, o.target.as_str()), (0, "me/app"));
+
+    // More work, and a step that GitHub does not take.
+    hub.lock().unwrap().refuse = "Never".into();
+    g.gh(&["issue", "create", "-t", "Never", "-b", ""]);
+    g.gh(&["issue", "comment", "6", "-b", "lost with it"]);
+    g.gh(&["issue", "close", "3", "-c", "done"]);
+    assert_eq!(d.state().local[0].outbox.count, 4);
+    assert!(push_all(&d, "{}").unwrap().contains("no such thing"));
+    assert!(push_all(&d, "{}").is_some());
+    assert_eq!(push_all(&d, r#"{"skip":true}"#), None);
+    {
+        let h = hub.lock().unwrap();
+        assert_eq!((h.items.len(), h.items[1]["state"].as_str(), h.comments.last().unwrap().1["body"].as_str()), (4, Some("closed"), Some("done")));
+    }
+    let before = hub.lock().unwrap().log.len();
+    assert_eq!(push_all(&d, "{}"), None);
+    assert_eq!(hub.lock().unwrap().log.len(), before);
+    assert_eq!(d.ask("POST /local/app/push-all", r#"{"to":"me/other"}"#).0, 400);
+    // Someone else's commits on GitHub are safe.
+    w.at("", &["clone", "-q", "hub/me/app.git", "theirs"]);
+    w.at("theirs", &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+    w.at("theirs", &["push", "-q", "../hub/me/app.git", "HEAD:main"]);
+    w.git(&["checkout", "-q", "main"]);
+    w.git(&["pull", "-q", "origin", "main"]);
+    w.commit("ours");
+    w.git(&["push", "-q", "origin", "main"]);
+    assert!(push_all(&d, "{}").unwrap().contains("did not take it"));
 }

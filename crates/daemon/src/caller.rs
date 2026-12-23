@@ -40,8 +40,24 @@ pub fn identify(stream: &uds_windows::UnixStream) -> Caller {
     let what = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_cwd(UpdateKind::Always);
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, what);
     let Some(process) = system.process(pid) else { return Caller::default() };
-    let args: Vec<String> = process.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    let folder = process.cwd().map(Path::to_path_buf);
+    let args = process.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    known(args, process.cwd().map(Path::to_path_buf))
+}
+
+#[cfg(target_os = "linux")]
+pub fn identify(stream: &tokio::net::UnixStream) -> Caller {
+    let Some(pid) = stream.peer_cred().ok().and_then(|c| c.pid()) else { return Caller::default() };
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let args = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    known(args, std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn identify(_: &tokio::net::UnixStream) -> Caller {
+    Caller::default()
+}
+
+fn known(args: Vec<String>, folder: Option<PathBuf>) -> Caller {
     let named = args.iter().any(|a| a.contains(&format!("{}/", glp_core::LOCAL_OWNER)));
     Caller {
         command: glp_core::redact::command(&args),

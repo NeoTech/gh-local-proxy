@@ -120,9 +120,13 @@ pub fn empty(ui: &mut Ui, head: &str, text: &str) {
 /// How a request went, in a word or two.
 pub fn outcome(e: &Exchange) -> (String, Color32) {
     match e.phase {
+        Phase::Held if e.method == "PUSH" => ("Not sent yet".into(), PURPLE),
+        Phase::Replaced => ("Replaced".into(), DIM),
+        Phase::Rejected if e.method == "PUSH" => ("Dropped".into(), DIM),
+        Phase::Done if e.method == "PUSH" && e.host == "github.com" => ("Sent to GitHub".into(), GREEN),
         Phase::Held => ("Needs approval".into(), PURPLE),
         // The daemon notes a push when it is let through; git reports the rest.
-        Phase::Done if e.method == "PUSH" => (if e.host == "github.com" { "Passed on" } else { "Pushed" }.into(), GREEN),
+        Phase::Done if e.method == "PUSH" => ("Pushed".into(), GREEN),
         Phase::Throttled => ("Waiting".into(), AMBER),
         Phase::Sent => ("Under way".into(), BLUE),
         Phase::Failed => ("Failed".into(), RED),

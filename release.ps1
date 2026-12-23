@@ -1,9 +1,10 @@
-# Builds the installer and the zip on this computer, and can publish them.
+# Builds the installer, the zip and the Linux tar.gz on this computer, and can publish them.
 #
 #   .\release.ps1             build into target\dist\out
 #   .\release.ps1 -Publish    also create the release on GitHub
 #
-# Needs Rust with the MSVC toolchain, Inno Setup 6 and, to publish, gh.
+# Needs Rust with the MSVC toolchain, Inno Setup 6, Git Bash, what linux.sh needs
+# and, to publish, gh.
 param([switch]$Publish, [switch]$SkipTests)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -60,15 +61,28 @@ foreach ($d in $files, $out) {
     if (Test-Path $d) { Remove-Item -Recurse -Force $d }
     New-Item -ItemType Directory $d | Out-Null
 }
-foreach ($exe in 'gh-local-proxy.exe', 'gh-proxyd.exe') {
-    $from = Join-Path $dist "$triple\release\$exe"
+
+$bash = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) 'bin\bash.exe'
+$targetBefore = $env:CARGO_TARGET_DIR
+$env:CARGO_TARGET_DIR = $dist
+try { Invoke-Tool 'Build for Linux' { & $bash linux.sh build -q --release --locked -p gh-proxyd -p glp } }
+finally { $env:CARGO_TARGET_DIR = $targetBefore }
+$linux = Join-Path $dist "linux\gh-local-proxy-$version"
+if (Test-Path "$dist\linux") { Remove-Item -Recurse -Force "$dist\linux" }
+New-Item -ItemType Directory $linux | Out-Null
+
+$programs = @('gh-local-proxy.exe', 'gh-proxyd.exe', 'glp.exe' | ForEach-Object { , @("$triple\release\$_", $files) }) +
+    @('gh-proxyd', 'glp' | ForEach-Object { , @("x86_64-unknown-linux-gnu\release\$_", $linux) })
+foreach ($program in $programs) {
+    $exe, $to = $program
+    $from = Join-Path $dist $exe
     $raw = [IO.File]::ReadAllBytes($from)
     foreach ($text in [Text.Encoding]::GetEncoding(28591).GetString($raw), [Text.Encoding]::Unicode.GetString($raw)) {
         foreach ($private in $env:USERPROFILE, $env:USERPROFILE.Replace('\', '/')) {
             if ($text.IndexOf($private, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$exe contains $private" }
         }
     }
-    Copy-Item $from $files
+    Copy-Item $from $to
 }
 
 Write-Host '== Licenses'
@@ -96,6 +110,10 @@ if ($seen.Count -lt 50) { throw 'The licenses of the packages were not found' }
 
 $zip = Join-Path $out "gh-local-proxy-$version-windows-x64.zip"
 Compress-Archive -Path "$files\*" -DestinationPath $zip
+Copy-Item (Join-Path $files '*.txt') $linux
+$tar = Join-Path $out "gh-local-proxy-$version-linux-x64.tar.gz"
+# Windows has no mark for programs, so tar is told.
+Invoke-Tool 'Linux package' { & $bash -c 'cd "$1" && tar --owner=0 --group=0 --mode=755 -czf "$2" "$3"' x "$dist\linux".Replace('\', '/') (& $bash -c 'cygpath -u "$1"' x $tar) "gh-local-proxy-$version" }
 Invoke-Tool 'Installer' { & $iscc /Qp "/DVersion=$version" "/DSource=$files" "/DOutput=$out" installer\gh-local-proxy.iss }
 
 $sums = Get-ChildItem $out -File | ForEach-Object { "$((Get-FileHash $_.FullName).Hash.ToLower())  $($_.Name)" }

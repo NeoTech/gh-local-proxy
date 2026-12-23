@@ -23,12 +23,14 @@ pub struct Settings {
     /// Keep writes waiting until they are approved in the app.
     pub hold_writes: bool,
     pub keep_days: u32,
-    /// Keep git pushes waiting until they are approved in the app.
+    /// Keep git pushes here until they are sent from the app. Git does not wait.
     pub hold_pushes: bool,
     /// Proves that a push comes from this user's git. Kept in git's settings.
     pub git_key: String,
     /// Where new local repositories go. Empty is `repos` in the home folder.
     pub repo_folder: String,
+    /// `gh repo create` makes the repository on this computer.
+    pub work_locally: bool,
 }
 
 impl Default for Settings {
@@ -47,6 +49,7 @@ impl Default for Settings {
             hold_pushes: true,
             git_key: String::new(),
             repo_folder: String::new(),
+            work_locally: false,
         }
     }
 }
@@ -89,6 +92,8 @@ pub enum Phase {
     Done,
     Failed,
     Rejected,
+    /// Another push of the same branch took its place.
+    Replaced,
     /// The client hung up before there was an answer.
     Abandoned,
     /// Encrypted tunnel; only sizes are known.
@@ -142,6 +147,15 @@ pub struct Exchange {
     /// How many reads were sent together. 0 when it went alone.
     #[serde(default)]
     pub batch: u32,
+    /// What happened to a push so far, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<PushStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PushStep {
+    pub at: f64,
+    pub what: String,
 }
 
 /// Headers and bodies. Kept in memory only.
@@ -218,10 +232,21 @@ pub struct Snapshot {
     /// Where new local repositories go now.
     #[serde(default)]
     pub repo_folder: String,
+    /// The last time git came by to push to GitHub, also with nothing to send.
+    #[serde(default)]
+    pub push_contact: Option<PushContact>,
     /// Requests per client name.
     pub clients: BTreeMap<String, u64>,
     /// Only the exchanges that changed since the asked revision.
     pub changed: Vec<Exchange>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PushContact {
+    pub repo: String,
+    pub at: f64,
+    /// Why GitHub could not be asked.
+    pub error: Option<String>,
 }
 
 /// A push that arrived, sent by the hook to the daemon.
@@ -230,6 +255,9 @@ pub struct Push {
     /// Ties the hook to the connection it serves.
     pub ticket: String,
     pub repo: String,
+    /// Where GitHub is reached.
+    #[serde(default)]
+    pub upstream: String,
     /// Such as "push main" or "force push main".
     pub summary: String,
     /// Commits and diff, as shown for approval.
@@ -237,6 +265,16 @@ pub struct Push {
     /// For a repository kept on this computer. Never held.
     #[serde(default)]
     pub local: bool,
+    #[serde(default)]
+    pub changes: Vec<PushChange>,
+}
+
+/// A branch or tag. All zeros stand for one that is not there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PushChange {
+    pub name: String,
+    pub old: String,
+    pub new: String,
 }
 
 /// Owner of the repositories kept on this computer. GitHub allows no dots in
@@ -269,12 +307,46 @@ pub struct LocalRepo {
     /// The project folder it was made from.
     #[serde(default)]
     pub project: Option<Project>,
+    /// What GitHub has not got yet.
+    #[serde(default)]
+    pub outbox: Outbox,
     /// Was there before and is used where it is.
     #[serde(default)]
     pub in_place: bool,
     /// Its folder cannot be found now, perhaps on a drive that is not there.
     #[serde(default)]
     pub missing: bool,
+}
+
+/// Everything that happened in a local repository since GitHub last heard.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Outbox {
+    pub count: usize,
+    /// The first of them, in words.
+    pub steps: Vec<String>,
+    /// `owner/name` on GitHub. Empty until it was sent once.
+    pub target: String,
+    /// gh was told to make a public one.
+    pub public: bool,
+    pub running: bool,
+    /// Steps that this or the last playback did.
+    pub done: usize,
+    pub error: Option<String>,
+}
+
+/// How to send it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PushAll {
+    /// `owner/name` or a name on GitHub, when it is not the usual one.
+    pub to: Option<String>,
+    /// Whether a new repository is public. As gh was told, if not given.
+    pub public: Option<bool>,
+    /// Go on in a repository that has something in it.
+    pub existing: bool,
+    /// Leave out the step that comes next.
+    pub skip: bool,
 }
 
 /// A folder in which someone works, next to its local repository.

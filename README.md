@@ -1,8 +1,11 @@
 # GH Local Proxy
 
-A Windows app that sits between `gh` and GitHub. It shows what every `gh`
-command does, keeps you under GitHub's rate limits, and can hold changes until
-you approve them.
+Sits between `gh`, `git push` and GitHub. It shows what every `gh` command does,
+keeps you under GitHub's rate limits, and keeps pushes and changes here until you
+send them. You can also work on this computer only and send everything later.
+
+There is an app for Windows, and a command line tool, `glp`, for Windows and
+Linux.
 
 ![Repositories: every gh command, per repository](screenshot-repositories.png)
 
@@ -15,6 +18,8 @@ needs no administrator. With the zip, unpack all files to one folder and start
 `gh-local-proxy.exe`. The programs are not signed, so Windows may warn the first
 time; `SHA256SUMS.txt` has the checksums. Uninstalling leaves your settings and
 local repositories in `%USERPROFILE%\.gh-local-proxy`.
+
+For Linux, see [below](#command-line-and-linux).
 
 ## Build and run
 
@@ -29,7 +34,8 @@ Press **Send gh through the proxy** to begin.
 Closing the window puts the app in the tray, next to the clock, and the daemon
 keeps working. Click the icon to open the window again. An orange dot means that
 a change waits for your approval. **Quit and stop the daemon** in the icon's menu
-ends both. Stopping the daemon, there or under *Proxy and setup*, also sends `gh` and `git` straight to GitHub again. If the daemon was killed
+ends both. Stopping the daemon, there or under *Proxy and setup*, also sends
+`gh` and `git` straight to GitHub again. If the daemon was killed
 and `gh` or `git push` cannot connect, run:
 
     target\release\gh-proxyd.exe unroute
@@ -52,14 +58,17 @@ and `gh` or `git push` cannot connect, run:
   seconds (off by default).
 - **Held changes:** when on, everything that changes something waits for a yes
   or no in the app. `gh` waits too.
-- **Git pushes:** when on, `git push` waits while the app shows the commits and
-  the diff. Force pushes and deletions are named as such.
+- **Git pushes:** when on, `git push` is done at once, but the push stays here.
+  You see the commits and the diff, and send it to GitHub when you want. Force
+  pushes and deletions are named as such.
+- **Work locally:** repositories, issues and pull requests on this PC only, and
+  one button that plays all of it back to GitHub.
 
 The *Guides* tab has the steps for each setup, with your own addresses filled in.
 
 ## Screens
 
-**Held changes:** read a change or a push before it reaches GitHub.
+**Held changes:** pushes that are kept here, and changes that wait for a yes.
 
 ![Held changes](screenshot-held-changes.png)
 
@@ -83,9 +92,20 @@ The *Guides* tab has the steps for each setup, with your own addresses filled in
 
 The switch adds a `pushInsteadOf` redirect to git's global settings, so
 repositories keep their origin and fetching is not touched. The daemon keeps a
-copy of each pushed repository in `mirrors`, runs git there, and after approval
-pushes on to GitHub with your normal git login. The push is all or nothing, and
-fails if the branch on GitHub changed while it waited.
+copy of each pushed repository in `mirrors` and takes the push there. git is done
+at once and says that the push is not on GitHub yet.
+
+Each push has a history: arrived, kept, sent, failed or dropped. It is written to
+disk before git gets its answer, so nothing is lost when the computer stops. Send
+it in the app or with `glp send`; if that fails, it stays and you can try again.
+The daemon uses your normal git login. A push goes to GitHub completely or not at
+all, and is refused if the branch there changed in the meantime.
+
+- Until you send it, nobody else sees the commits, and `gh` cannot open a pull
+  request for a new branch.
+- git believes the commits are on GitHub until the next `git fetch`.
+- Pushing the same branch again replaces what waits.
+- Once a repository was pushed through here, pushing works without internet.
 
 This guards against mistakes, not against someone who wants around it: a
 repository with its own `pushurl` is not redirected. Git LFS files must go to
@@ -99,7 +119,7 @@ in the app, then use plain git:
     git remote add local https://github.com/local.pc/NAME.git
     git push -u local HEAD
 
-Nothing goes to GitHub and no internet is needed. A rule in git's global
+Nothing goes to GitHub until you say so, and no internet is needed. A rule in git's global
 settings sends these addresses to the daemon. They keep the form of a GitHub
 address so that `gh` can recognise them; GitHub allows no dots in owner names, so
 they cannot collide with a real account.
@@ -114,7 +134,7 @@ these itself from `local.sqlite` and never passes them on:
     gh pr create
 
 Not there: releases, projects, milestones and comments on single
-lines. `gh repo delete` is refused, because there is no other copy.
+lines. `gh repo delete` is refused, because there may be no other copy.
 
 **Add an existing project** in the app takes in a project you already have. The
 folder stays where it is and gets a remote: `origin` if it has none, otherwise
@@ -124,6 +144,36 @@ using GitHub in that folder; add `-R local.pc/NAME` for the local one. A bare
 repository is used where it is.
 
 New repositories go to `repos` in the home folder, or to a folder you choose.
+
+### Work locally, push all later
+
+Turn on **Work locally** in the app, or run `glp work-locally on`. gh must go
+through the proxy. The usual command then makes the repository on this computer:
+
+    gh repo create NAME --private --source . --push
+
+What happens in a local repository is recorded: commits, issues, pull requests,
+labels, comments, reviews and merges. **Push all**, or `glp repo push-all NAME`,
+plays it back to GitHub in order. If there is no such repository on GitHub, it is
+made, private unless you asked for a public one. The next *Push all* sends only
+what is new.
+
+- GitHub gives its own numbers, so an issue can get another one. Mentions like
+  `#3` in texts are changed to match. Everything is dated the day it is sent and
+  is in your name.
+- Commits keep their IDs. A squashed or rebased pull request is closed with a
+  comment instead of shown as merged, because GitHub cannot see that it was.
+- GitHub does not let you approve your own pull request, so reviews arrive as
+  comments. Assignees other than you are left out.
+- It stops at the first step that fails, and goes on from there the next time.
+  You can also leave out that step. What belongs to it is left out too.
+- A repository on GitHub that has something in it is refused, unless you say that
+  this belongs there. Commits that others pushed are never overwritten.
+- It goes one way. What others do on GitHub does not come back by itself. The
+  project's remote stays local; to work with GitHub directly from then on:
+  `git remote set-url origin https://github.com/OWNER/NAME.git`
+- Workflow runs are not played back. Pull requests that were finished before
+  0.2.0 arrive as closed issues that say so.
 
 ### Workflows
 
@@ -147,8 +197,48 @@ nothing on GitHub, and what they push starts no further workflows.
 - Never starts: `schedule` and other events. Secrets and variables are empty.
 - Two jobs run at a time, each in a fresh folder. The last 50 runs are kept.
 
-The repositories are normal bare repositories in `repos`. There is no other copy.
+The repositories are normal bare repositories in `repos`. Until you push all of
+it, there is no other copy.
 Only git itself is needed, and only this computer can reach them.
+
+## Command line and Linux
+
+`glp` does what the app does. Add `--json` for scripts, and `--help` for the rest.
+
+| Command | What |
+| --- | --- |
+| `glp start`, `stop`, `status` | The daemon |
+| `glp route gh on`, `glp route pushes on` | Send gh and git pushes through it |
+| `glp waiting`, `show ID` | Pushes and changes that wait, with the diff |
+| `glp send ID` or `--all`, `glp drop ID` | Send them to GitHub, or not |
+| `glp log -f` | Follow the requests |
+| `glp work-locally on` | `gh repo create` stays on this computer |
+| `glp repo list`, `new`, `add`, `show NAME` | Local repositories |
+| `glp repo push-all NAME` | Play everything back to GitHub |
+| `glp settings` | Show or change settings |
+
+On Linux, unpack the `tar.gz` from the release page (64-bit Intel or AMD, glibc
+2.35 or newer, such as Ubuntu 22.04). Keep `glp` and `gh-proxyd` in one folder:
+
+    ./glp start
+    ./glp route gh on
+    ./glp route pushes on
+
+To start it with the computer, save this as
+`~/.config/systemd/user/gh-local-proxy.service`, with your own path:
+
+    [Unit]
+    Description=GH Local Proxy
+
+    [Service]
+    ExecStart=%h/gh-local-proxy/gh-proxyd
+    Restart=on-failure
+
+    [Install]
+    WantedBy=default.target
+
+Then run `systemctl --user enable --now gh-local-proxy`, and
+`loginctl enable-linger` if it should run while nobody is logged in.
 
 ## Other machines
 
@@ -161,18 +251,27 @@ is passed on encrypted: only its size is shown.
 
 ## Files
 
-Everything is in `%USERPROFILE%\.gh-local-proxy`. The log there holds addresses
-and results. Contents of requests stay in memory.
-Copies of repositories you pushed are in `mirrors`; they can be deleted.
-Local repositories are in `repos`, their issues and pull requests in
-`local.sqlite`; those are the only copy.
+Everything is in `.gh-local-proxy` in your user folder. The log there holds
+addresses and results. Contents of requests stay in memory.
+
+| What | Holds |
+| --- | --- |
+| `mirrors` | Copies of repositories you pushed, with the commits of pushes that wait |
+| `pushes.sqlite` | The history of pushes, with their commits' titles and diffs |
+| `repos` | Local repositories |
+| `local.sqlite` | Their issues, pull requests, and what is not on GitHub yet |
+
+Only delete `mirrors` and `pushes.sqlite` when no push waits. The last two may be
+the only copy.
 
 ## Code
 
 | Folder | What |
 | --- | --- |
 | `crates/core` | Shared types and rules: limits, reads and writes, hiding secrets |
-| `crates/daemon` | The proxy, and the GitHub stand-in for local repositories (`gql`, `api`, `forge`) |
+| `crates/daemon` | The proxy, and the GitHub stand-in for local repositories (`gql`, `api`, `forge`). Kept pushes are in `queue`, *Push all* in `journal` and `play` |
+| `crates/client` | Commands to the daemon, shared by the app and `glp` |
+| `crates/cli` | `glp` |
 | `crates/app` | The egui app |
 
 `cargo test --workspace` runs the daemon against a stand-in for GitHub, with the
@@ -180,10 +279,13 @@ installed `git` and `gh` in an isolated setup.
 `cargo build --features gh-local-proxy/shots` adds a mode that saves a picture
 of every screen to the folder in `GH_LOCAL_PROXY_SHOTS`.
 
+`linux.sh` builds the daemon and `glp` for Linux on Windows. It needs clang, and
+once a Linux in WSL to take the system libraries from; see the top of the file.
+
 ## Release
 
-`release.ps1` runs the tests and builds the installer and the zip on this
-computer, without GitHub Actions. `release.ps1 -Publish` also uploads them to
+`release.ps1` runs the tests and builds the installer, the zip and the
+Linux `tar.gz` on this computer, without GitHub Actions. `release.ps1 -Publish` also uploads them to
 the release page, tagged with the version in `Cargo.toml` and with the notes for
 it in `CHANGELOG.md`. Needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 

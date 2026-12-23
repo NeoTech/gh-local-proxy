@@ -24,14 +24,19 @@ pub struct State {
     pub authority: Authority,
     pub store: Store,
     pub stop: Notify,
-    /// Open pushes: ticket, and its log entry once the hook has reported.
-    pub pushes: Mutex<HashMap<String, Option<u64>>>,
+    /// Pushes that git is delivering now, by ticket.
+    pub pushes: Mutex<HashMap<String, Delivery>>,
+    /// Local repositories on their way to GitHub.
+    pub plays: Mutex<HashMap<String, crate::play::Playback>>,
+    /// Pushes that wait to be sent to GitHub.
+    pub queue: Mutex<crate::queue::Queue>,
     pub mirrors: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub local: Mutex<BTreeMap<String, glp_core::LocalRepo>>,
     forge: Mutex<crate::forge::Forge>,
     /// Branches and tags of local repositories, as last seen.
     /// When the app last asked.
     pub app_seen: Mutex<f64>,
+    pub push_contact: Mutex<Option<PushContact>>,
     pub refs: Mutex<HashMap<String, BTreeMap<String, String>>>,
     /// Runs that are going, with their stop signal.
     pub running: Mutex<HashMap<u64, tokio_util::sync::CancellationToken>>,
@@ -41,6 +46,14 @@ pub struct State {
     pub batches: crate::batch::Batches,
     log: Mutex<Log>,
     cache: Mutex<Cache>,
+}
+
+#[derive(Default)]
+pub struct Delivery {
+    /// Decided at the start: keep it here, or pass it on right away.
+    pub hold: bool,
+    /// Set once the hook has reported what is in it.
+    pub waiting: Option<u64>,
 }
 
 #[derive(Default)]
@@ -94,8 +107,11 @@ impl State {
             settings.git_key = random_token();
         }
         let store = Store::open(&home.join("log.sqlite"), settings.keep_days)?;
-        let items: VecDeque<_> = store.recent(500)?.into();
-        let next_id = items.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+        let queue = crate::queue::Queue::open(&home, settings.keep_days)?;
+        let mut items: VecDeque<Exchange> = store.recent(500)?.into();
+        items.retain(|e| !queue.all.contains_key(&e.id));
+        items.extend(queue.all.values().map(|w| w.exchange.clone()));
+        let next_id = items.iter().map(|e| e.id).max().unwrap_or(0).max(queue.last) + 1;
         let mut log = Log { next_id, items, ..Default::default() };
         // The app asks for changes since 0, so history needs a revision too.
         for (i, item) in log.items.iter_mut().enumerate() {
@@ -131,10 +147,13 @@ impl State {
             store,
             stop: Notify::new(),
             pushes: Default::default(),
+            plays: Default::default(),
+            queue: Mutex::new(queue),
             mirrors: Default::default(),
             local: Default::default(),
             forge: Mutex::new(crate::forge::Forge::open(&home)?),
             app_seen: Default::default(),
+            push_contact: Default::default(),
             refs: Default::default(),
             running: Default::default(),
             job_slots: Semaphore::new(2),
@@ -197,6 +216,11 @@ impl State {
         slots.1.clone()
     }
 
+    /// One at a time for each copy of a repository on GitHub.
+    pub fn mirror(&self, repo: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.mirrors.lock().unwrap().entry(repo.to_ascii_lowercase()).or_default().clone()
+    }
+
     pub fn cached(&self, key: &[u8; 32]) -> Option<Cached> {
         self.cache.lock().unwrap().map.get(key).cloned()
     }
@@ -247,6 +271,7 @@ impl State {
             quotas,
             repos: log.repos.values().cloned().collect(),
             clients: log.clients.clone(),
+            push_contact: self.push_contact.lock().unwrap().clone(),
             local: {
                 let mut all: Vec<_> = self.local.lock().unwrap().values().cloned().collect();
                 all.iter_mut().for_each(|r| r.missing = !std::path::Path::new(&r.path).exists());
@@ -283,7 +308,9 @@ impl Log {
         let id = e.id;
         self.items.push_back(e);
         while self.items.len() > KEEP_EXCHANGES {
-            self.items.pop_front();
+            // Those that wait for the user can be old.
+            let Some(i) = self.items.iter().position(|e| e.phase != Phase::Held) else { break };
+            self.items.remove(i);
         }
         id
     }

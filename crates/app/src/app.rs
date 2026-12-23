@@ -1,4 +1,4 @@
-use crate::link::{Ask, Link, News};
+use crate::link::{Ask, Command, Link, News};
 use crate::theme::*;
 use crate::traffic::Traffic;
 use crate::widgets::*;
@@ -39,6 +39,8 @@ pub struct App {
     pub new_repo: String,
     /// An existing project that was picked, and the name it gets.
     pub adopting: Option<(PathBuf, String)>,
+    /// The local repository about to go to GitHub, and how.
+    pub sending: Option<(String, glp_core::PushAll)>,
     /// A folder dialog to open, and the one that is open.
     pub pick: Option<Pick>,
     picking: Option<(Pick, Receiver<Option<PathBuf>>)>,
@@ -94,7 +96,8 @@ impl Model {
                     self.items.insert(e.id, e);
                 }
                 while self.items.len() > KEEP {
-                    self.items.pop_first();
+                    let Some(id) = self.items.values().find(|e| e.phase != Phase::Held).map(|e| e.id) else { break };
+                    self.items.remove(&id);
                 }
                 self.state = Some(s);
             }
@@ -121,6 +124,7 @@ impl App {
             repo_filter: String::new(),
             new_repo: String::new(),
             adopting: None,
+            sending: None,
             pick: None,
             picking: None,
             // Pictures for checking the look need no icon.
@@ -159,7 +163,7 @@ impl App {
                 }
                 if self.model.offline {
                     if primary(ui, "Start daemon").clicked() {
-                        self.asks.push(Ask::Start);
+                        self.asks.push(Ask::Do(Command::Start));
                     }
                 } else if self.model.routed() {
                     ui.label(dim("gh on this PC uses the proxy"));
@@ -267,7 +271,7 @@ impl App {
                 Ok(Some(path)) if *what == Pick::NewRepos => {
                     if let Some(s) = &self.model.state {
                         let set = Settings { repo_folder: path.display().to_string(), ..s.settings.clone() };
-                        self.asks.push(Ask::Save(Box::new(set)));
+                        self.asks.push(Ask::Do(Command::Save(Box::new(set))));
                     }
                 }
                 Ok(Some(path)) => {
@@ -300,7 +304,7 @@ impl App {
             && draft != s.settings
         {
             s.settings = draft.clone();
-            self.asks.push(Ask::Save(Box::new(draft)));
+            self.asks.push(Ask::Do(Command::Save(Box::new(draft))));
         }
     }
 }
@@ -326,7 +330,7 @@ impl eframe::App for App {
         let state = match (held, self.model.offline) {
             (_, true) => "daemon stopped".into(),
             (0, _) => "running".into(),
-            (n, _) => format!("{} approval", plural(n, "change waits for", "changes wait for")),
+            (n, _) => format!("{} for you", plural(n, "change waits", "changes wait")),
         };
         tray.say(held > 0, format!("GH Local Proxy: {state}"));
         while let Ok(wish) = tray.wishes.try_recv() {

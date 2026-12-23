@@ -1,7 +1,7 @@
 //! Repositories kept on this computer, under an owner GitHub cannot have.
 
 use crate::api::{Answer, Api};
-use crate::git::{git, good, run};
+use crate::git::{at, git, good, run};
 use crate::state::State;
 use glp_core::{LOCAL_OWNER, LocalRepo, Project, now};
 use serde::{Deserialize, Serialize};
@@ -95,7 +95,7 @@ pub async fn create(state: &State, name: &str) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     run(git().args(["init", "-q", "--bare", "--initial-branch=main"]).arg(&dir)).await?;
     // Folders are in lower case, so the name as typed is kept here.
-    run(git().arg("-C").arg(&dir).args(["config", "glp.name", name])).await?;
+    run(git().args(at(&dir)).args(["config", "glp.name", name])).await?;
     if !usual {
         set_place(&state.home, name, Some(Place { name: name.into(), path: dir.clone(), in_place: false }))?;
     }
@@ -134,7 +134,7 @@ pub async fn adopt(state: &Arc<State>, path: &str, name: &str) -> Result<String,
         return Err(format!("There is no folder {}.", given.display()));
     }
     let ask = async |dir: &Path, args: &[&str]| -> Result<String, String> {
-        let out = run(git().arg("-C").arg(dir).args(args)).await?;
+        let out = run(git().args(at(dir)).args(args)).await?;
         Ok(String::from_utf8_lossy(&out).trim().to_owned())
     };
     let bare = ask(&given, &["rev-parse", "--is-bare-repository"]).await.map_err(|e| match e.contains("not a git repository") {
@@ -285,7 +285,7 @@ pub async fn look(state: &State, name: &str) {
         return;
     }
     let ask = async |args: &[&str]| {
-        let out = run(git().arg("-C").arg(dir).args(args)).await.ok()?;
+        let out = run(git().args(at(dir)).args(args)).await.ok()?;
         Some(String::from_utf8_lossy(&out).trim().to_owned())
     };
     let format = "--format=%(refname:short)%09%(committerdate:unix)%09%(subject)";
@@ -306,8 +306,16 @@ pub async fn look(state: &State, name: &str) {
     let project = ask(&["config", "glp.project"]).await.filter(|p| !p.is_empty());
     // Kept locked until it is stored, so that nothing newer gets overwritten.
     let forge = state.forge();
+    if let Err(e) = forge.begin_journal(&folder) {
+        eprintln!("{folder}: {}", e.text);
+    }
     let repo = LocalRepo {
         items: forge.summary(&folder),
+        outbox: {
+            let (upstream, public) = forge.repo(&folder).map(|r| (r.upstream, r.visibility == "PUBLIC")).unwrap_or_default();
+            let steps = forge.steps(&folder).map(|s| s.0).unwrap_or_default();
+            crate::play::outbox(state, &folder, upstream, public, &steps)
+        },
         run_workflows: forge.repo(&folder).is_ok_and(|r| r.workflows),
         workflows,
         runs: forge.run_summary(&folder),

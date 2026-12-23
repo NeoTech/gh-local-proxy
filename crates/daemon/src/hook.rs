@@ -1,7 +1,7 @@
 //! Runs inside git when a push has arrived: describes it, waits for the answer
 //! and sends it to GitHub. What it prints is shown to whoever runs `git push`.
 
-use glp_core::{Control, Push};
+use glp_core::{Control, Push, PushChange};
 use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 
@@ -81,7 +81,7 @@ impl Change {
     }
 }
 
-fn ask(push: &Push) -> Result<(), String> {
+fn ask(push: &Push) -> Result<String, String> {
     let file = glp_core::home_dir().join("control.json");
     let raw = std::fs::read(file).map_err(|_| "the daemon is not running.".to_owned())?;
     let control: Control = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
@@ -98,7 +98,7 @@ fn ask(push: &Push) -> Result<(), String> {
     stream.read_to_string(&mut answer).map_err(lost)?;
     let (head, text) = answer.split_once("\r\n\r\n").ok_or("the daemon stopped.")?;
     match head.split(' ').nth(1) {
-        Some("200") => Ok(()),
+        Some("200") => Ok(text.to_owned()),
         _ => Err(text.to_owned()),
     }
 }
@@ -129,12 +129,14 @@ pub fn run() -> Result<(), String> {
         text.truncate(cut);
         text += "\n[The rest is too long to show]\n";
     }
-    if !upstream.is_empty() {
-        eprintln!("GH Local Proxy: {summary}. If it waits here, approve it in the app.");
-    }
     let local = upstream.is_empty();
-    ask(&Push { ticket, repo, summary, text, local })?;
+    let list = changes.iter().map(|c| PushChange { name: c.name.clone(), old: c.old.clone(), new: c.new.clone() }).collect();
+    let kept = ask(&Push { ticket, repo, upstream: upstream.clone(), summary: summary.clone(), text, local, changes: list })?;
     if local {
+        return Ok(());
+    }
+    if !kept.is_empty() {
+        eprintln!("GH Local Proxy: {summary} {kept}");
         return Ok(());
     }
 

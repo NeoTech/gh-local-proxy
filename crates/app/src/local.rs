@@ -1,11 +1,11 @@
 //! Repositories kept on this computer.
 
 use crate::app::{App, Pick};
-use crate::link::Ask;
+use crate::link::{Ask, Command};
 use crate::theme::*;
 use crate::widgets::*;
 use eframe::egui::{self, Align, Key, Layout, TextEdit, Ui};
-use glp_core::{LOCAL_OWNER, LocalRepo, LocalRun, Project, Settings};
+use glp_core::{LOCAL_OWNER, LocalRepo, LocalRun, Project, PushAll, Settings};
 
 pub fn address(name: &str) -> String {
     format!("https://github.com/{LOCAL_OWNER}/{name}.git")
@@ -17,7 +17,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             card(ui, |ui| {
                 ui.label(title("New local repository"));
-                ui.label(dim("Kept on this PC and never sent to GitHub. Works without internet. There is no other copy, so include it in your backup."));
+                ui.label(dim("Kept on this PC. Works without internet, and goes to GitHub only when you push all of it. There is no other copy, so include it in your backup."));
                 ui.add_space(4.0);
                 ui.add_enabled_ui(!self.model.offline, |ui| {
                     ui.horizontal(|ui| {
@@ -27,7 +27,7 @@ impl App {
                         let name = self.new_repo.trim().to_owned();
                         let clicked = ui.add_enabled_ui(!name.is_empty(), |ui| primary(ui, "Create").clicked()).inner;
                         if (clicked || enter) && !name.is_empty() {
-                            self.asks.push(Ask::NewRepo(name));
+                            self.asks.push(Ask::Do(Command::NewRepo(name)));
                             self.new_repo.clear();
                         }
                     });
@@ -39,7 +39,18 @@ impl App {
                             self.pick = Some(Pick::NewRepos);
                         }
                         if !s.settings.repo_folder.is_empty() && ui.small_button("Use standard folder").clicked() {
-                            self.asks.push(Ask::Save(Box::new(Settings { repo_folder: String::new(), ..s.settings.clone() })));
+                            self.asks.push(Ask::Do(Command::Save(Box::new(Settings { repo_folder: String::new(), ..s.settings.clone() }))));
+                        }
+                    });
+                });
+            });
+            card(ui, |ui| {
+                let about = "gh repo create makes the repository on this PC instead of on GitHub. Issues, pull requests and commits stay here too, until you push all of it. Needs gh to go through the proxy.";
+                setting(ui, "Work locally", about, |ui| {
+                    let mut on = s.settings.work_locally;
+                    ui.add_enabled_ui(!self.model.offline, |ui| {
+                        if switch(ui, &mut on, "Work locally").changed() {
+                            self.asks.push(Ask::Do(Command::Save(Box::new(Settings { work_locally: on, ..s.settings.clone() }))));
                         }
                     });
                 });
@@ -77,7 +88,7 @@ impl App {
             ui.add(TextEdit::singleline(&mut name).desired_width(260.0));
             self.adopting = Some((path.clone(), name.clone()));
             if ui.add_enabled_ui(!name.trim().is_empty(), |ui| primary(ui, "Add").clicked()).inner {
-                self.asks.push(Ask::Adopt(path, name.trim().to_owned()));
+                self.asks.push(Ask::Do(Command::Adopt { path, name: name.trim().to_owned() }));
                 self.adopting = None;
             }
             if ui.button("Cancel").clicked() {
@@ -100,7 +111,7 @@ impl App {
                         let _ = std::process::Command::new("explorer").arg(&r.path).spawn();
                     }
                     if (r.in_place || r.missing) && ui.button("Remove from list").on_hover_text("The folder and its files stay as they are.").clicked() {
-                        self.asks.push(Ask::Forget(r.name.clone()));
+                        self.asks.push(Ask::Do(Command::Forget(r.name.clone())));
                     }
                 });
             });
@@ -121,6 +132,7 @@ impl App {
                 });
                 let line = format!("git clone {}", address(&r.name));
                 copy_line(ui, &line, &line);
+                self.outbox(ui, r);
                 items(ui, r);
                 self.workflows(ui, r);
             } else {
@@ -131,6 +143,73 @@ impl App {
 }
 
 impl App {
+    /// What GitHub has not got yet, and the button that sends it.
+    fn outbox(&mut self, ui: &mut Ui, r: &LocalRepo) {
+        let o = &r.outbox;
+        if o.count == 0 && o.target.is_empty() {
+            return;
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let left = match (o.count, o.target.as_str()) {
+                (0, to) => format!("Everything is on GitHub, in {to}"),
+                (n, "") => format!("{} not on GitHub", plural(n as u64, "step", "steps")),
+                (n, to) => format!("{} not in {to} yet", plural(n as u64, "step", "steps")),
+            };
+            ui.label(title(left));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if o.running {
+                    ui.label(egui::RichText::new(format!("Sending, {} done", o.done)).color(BLUE));
+                    ui.spinner();
+                } else if o.count > 0 && self.sending.as_ref().is_none_or(|(n, _)| *n != r.name) {
+                    ui.add_enabled_ui(!self.model.offline, |ui| {
+                        let again = o.error.is_some();
+                        if primary(ui, if again { "Try again" } else { "Push all" }).clicked() {
+                            match o.target.is_empty() {
+                                true => self.sending = Some((r.name.clone(), PushAll { to: Some(r.name.clone()), public: Some(o.public), ..Default::default() })),
+                                false => self.asks.push(Ask::Do(Command::PushAll { repo: r.name.clone(), how: Default::default() })),
+                            }
+                        }
+                        if again && !o.target.is_empty() && ui.button("Leave out this step").clicked() {
+                            self.asks.push(Ask::Do(Command::PushAll { repo: r.name.clone(), how: PushAll { skip: true, ..Default::default() } }));
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(e) = &o.error {
+            ui.label(egui::RichText::new(e).color(RED));
+        }
+        if let Some((_, how)) = self.sending.as_mut().filter(|(n, _)| *n == r.name) {
+            let (mut go, mut stop) = (false, false);
+            ui.horizontal(|ui| {
+                ui.label(dim("Name on GitHub"));
+                ui.add(TextEdit::singleline(how.to.get_or_insert_default()).hint_text("name or owner/name").desired_width(260.0));
+                go = primary(ui, "Push all to GitHub").clicked();
+                stop = ui.button("Cancel").clicked();
+            });
+            ui.checkbox(how.public.get_or_insert(o.public), "Make it public: everyone can see it. Otherwise it is private.");
+            ui.checkbox(&mut how.existing, "It is on GitHub already and has something in it. Add this to it.");
+            ui.label(dim("Makes the repository if it is not there, then sends the steps below in order, in your name and with today's date. Issue numbers can change; mentions like #3 follow."));
+            if go {
+                let mut how = how.clone();
+                how.to = how.to.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty() && *t != r.name);
+                self.asks.push(Ask::Do(Command::PushAll { repo: r.name.clone(), how }));
+            }
+            if go || stop {
+                self.sending = None;
+            }
+        }
+        if o.count > 0 {
+            egui::CollapsingHeader::new("Steps").id_salt((&r.path, "steps")).show(ui, |ui| {
+                o.steps.iter().for_each(|s| drop(ui.label(dim(s))));
+                if o.count > o.steps.len() {
+                    ui.label(dim(format!("and {} more", o.count - o.steps.len())));
+                }
+            });
+        }
+    }
+
     fn workflows(&mut self, ui: &mut Ui, r: &LocalRepo) {
         if r.workflows == 0 && r.runs.is_empty() && !r.run_workflows {
             return;
@@ -142,7 +221,7 @@ impl App {
             let mut on = r.run_workflows;
             ui.add_enabled_ui(!self.model.offline, |ui| {
                 if switch(ui, &mut on, "Run workflows").changed() {
-                    self.asks.push(Ask::Workflows(r.name.clone(), on));
+                    self.asks.push(Ask::Do(Command::Workflows { repo: r.name.clone(), on }));
                 }
             });
         });
@@ -181,7 +260,7 @@ impl App {
                 };
                 ui.label(egui::RichText::new(text).color(color));
                 if run.status != "completed" && ui.small_button("Stop").clicked() {
-                    self.asks.push(Ask::StopRun(run.id));
+                    self.asks.push(Ask::Do(Command::StopRun(run.id)));
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     badge(ui, &run.workflow, BLUE);

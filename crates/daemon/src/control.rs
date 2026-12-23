@@ -69,11 +69,20 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Response<Body> {
         }
         ("GET", ["detail", id]) => match id.parse().ok().and_then(|id| state.log().find_detail(id)) {
             Some(d) => reply(StatusCode::OK, serde_json::to_string(&d).unwrap()),
+            // Pushes can wait for longer than details are kept.
+            None if let Some(w) = state.queue.lock().unwrap().all.get(&id.parse().unwrap_or(0)) => {
+                let d = glp_core::Detail { request_body: w.text.clone(), ..Default::default() };
+                reply(StatusCode::OK, serde_json::to_string(&d).unwrap())
+            }
             None => reply(StatusCode::NOT_FOUND, "Details are no longer kept".into()),
         },
         ("POST", [what @ ("approve" | "reject"), id]) => {
             let id = id.parse().unwrap_or(0);
-            match state.log().decide(id, *what == "approve") {
+            let push = match *what {
+                "approve" => crate::queue::send(&state, id),
+                _ => crate::queue::forget(&state, id).await,
+            };
+            match push || state.log().decide(id, *what == "approve") {
                 true => ok(),
                 false => reply(StatusCode::CONFLICT, "That request is no longer waiting".into()),
             }
@@ -83,8 +92,8 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Response<Body> {
                 return reply(StatusCode::BAD_REQUEST, "Unreadable".into());
             };
             match serde_json::from_slice(&body.to_bytes()) {
-                Ok(push) => match crate::git::decide(state, push).await {
-                    Ok(()) => ok(),
+                Ok(push) => match crate::git::decide(state, push) {
+                    Ok(text) => reply(StatusCode::OK, text),
                     Err(e) => reply(StatusCode::FORBIDDEN, e),
                 },
                 Err(e) => reply(StatusCode::BAD_REQUEST, e.to_string()),
@@ -104,6 +113,19 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Response<Body> {
             Ok(()) => ok(),
             Err(e) => reply(StatusCode::BAD_REQUEST, e),
         },
+        ("POST", ["local", name, "push-all"]) => {
+            let Ok(body) = Limited::new(req.into_body(), 64 << 10).collect().await else {
+                return reply(StatusCode::BAD_REQUEST, "Unreadable".into());
+            };
+            let how = serde_json::from_slice(&body.to_bytes()).map_err(|e| e.to_string());
+            match how.and_then(|how| crate::play::start(&state, name, how)) {
+                Ok(()) => {
+                    crate::local::look(&state, name).await;
+                    ok()
+                }
+                Err(e) => reply(StatusCode::BAD_REQUEST, e),
+            }
+        }
         ("POST", ["local", name]) => match crate::local::create(&state, name).await {
             Ok(()) => {
                 state.forge().wipe(name);
